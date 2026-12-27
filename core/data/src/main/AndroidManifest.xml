@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <!-- ImageEncoder never loads/uses the HEIF writer below API 28. -->
+    <uses-sdk tools:overrideLibrary="androidx.heifwriter" />
+    <!-- ConnectivityObserver needs this to register a network callback (SPEC.md "OEM battery killers" / sync status line). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+</manifest>

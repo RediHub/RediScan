@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- NetworkTransportDetector needs this to read active-network transport (Wi-Fi vs cellular chunk size, SPEC.md §10.1). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+</manifest>

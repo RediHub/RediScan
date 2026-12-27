@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Gently curved/warped page contour for Mask crop mode, matching 1.65 stroke & rounded caps -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M5.2,4.4C9.5,3.1 14.5,5.3 18.8,4.1C19.6,3.9 20.25,4.5 20.15,5.35C19.6,9.8 19.4,14.2 20.1,18.65C20.25,19.5 19.55,20.15 18.7,19.95C14.3,18.9 9.7,20.9 5.3,19.75C4.5,19.55 3.9,18.85 4.05,18.0C4.7,13.9 4.7,10.1 4.05,5.95C3.9,5.15 4.45,4.6 5.2,4.4Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.65" />
+    <!-- Subtle inner curved-page fold/contour arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M7.6,9.2C10.5,8.4 13.5,9.9 16.4,9.1M7.6,13.4C10.5,12.6 13.5,14.1 16.4,13.3"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.5" />
+</vector>
