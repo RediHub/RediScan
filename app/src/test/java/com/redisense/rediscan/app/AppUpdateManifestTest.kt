@@ -11,7 +11,7 @@ class AppUpdateManifestTest {
     private fun manifestJson(
         versionCode: Int = 214,
         versionName: String = "V5.3-R214",
-        apkUrl: String = "https://github.com/RediHub/rediscan-releases/releases/download/v214/RediScan-V5.3-R214.apk",
+        apkUrl: String = "https://github.com/RediHub/RediScan/releases/download/v214/RediScan-V5.3-R214.apk",
         sha256: String = validSha,
         minSdk: Int = 26,
     ): String = """
@@ -40,7 +40,7 @@ class AppUpdateManifestTest {
             rawJson = manifestJson(),
             currentVersionCode = 213,
             sdkInt = 35,
-            manifestUrl = "http://github.com/RediHub/rediscan-releases/releases/latest/download/manifest.json",
+            manifestUrl = "http://github.com/RediHub/RediScan/releases/latest/download/manifest.json",
         )
         assertTrue(result is ManifestValidationResult.Rejected)
     }

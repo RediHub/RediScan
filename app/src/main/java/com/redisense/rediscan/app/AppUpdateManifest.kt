@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 const val UPDATE_MANIFEST_URL =
-    "https://github.com/RediHub/rediscan-releases/releases/latest/download/manifest.json"
+    "https://github.com/RediHub/RediScan/releases/latest/download/manifest.json"
 
 @Serializable
 data class AppUpdateManifest(

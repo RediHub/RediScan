@@ -40,8 +40,8 @@ android {
         }
     }
 
-    val appVersionCode = 228
-    val baseVersionName = "V5.3-R228"
+    val appVersionCode = 229
+    val baseVersionName = "V5.3-R229"
 
     defaultConfig {
         buildConfigField("String", "STILL_DETECTOR_VERSION", "\"5.3\"")
