@@ -1,6 +1,8 @@
 package com.redisense.rediscan.feature.library
 
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.Composable
@@ -15,7 +17,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
@@ -74,6 +81,43 @@ private data class ActiveDragSelect(
     val pointerOffset: Offset,
     val lastTargetIndex: Int,
 )
+
+private suspend fun PointerInputScope.detectDragSelectAfterLongPress(
+    onDragStart: (Offset) -> Boolean,
+    onDrag: (PointerInputChange) -> Unit,
+    onDragEnd: () -> Unit,
+) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+        if (!onDragStart(longPress.position)) return@awaitEachGesture
+        try {
+            val pointerId = longPress.id
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == pointerId }
+                if (change == null) {
+                    event.changes.forEach { it.consume() }
+                    if (event.changes.none { it.pressed }) break
+                    continue
+                }
+                if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                    // Consume the release in Initial pass BEFORE any child clickable sees it
+                    // in Main pass; otherwise holding still and lifting triggers child onClick
+                    // and immediately deselects the item.
+                    change.consume()
+                    break
+                }
+                change.consume()
+                if (change.positionChanged()) {
+                    onDrag(change)
+                }
+            }
+        } finally {
+            onDragEnd()
+        }
+    }
+}
 
 private fun LazyListState.hitTestItemIndex(pointerY: Float, orderedIds: List<String>): Int? {
     val visible = layoutInfo.visibleItemsInfo
@@ -159,10 +203,10 @@ internal fun Modifier.dragSelectAfterLongPress(
     }
 
     this.pointerInput(listState, enabled) {
-        detectDragGesturesAfterLongPress(
+        detectDragSelectAfterLongPress(
             onDragStart = { startOffset ->
                 val ids = latestOrderedIds
-                val anchor = listState.hitTestItemIndex(startOffset.y, ids) ?: return@detectDragGesturesAfterLongPress
+                val anchor = listState.hitTestItemIndex(startOffset.y, ids) ?: return@detectDragSelectAfterLongPress false
                 val anchorId = ids[anchor]
                 val base = latestSelection()
                 val selectMode = anchorId !in base
@@ -175,10 +219,10 @@ internal fun Modifier.dragSelectAfterLongPress(
                     pointerOffset = startOffset,
                     lastTargetIndex = anchor,
                 )
+                true
             },
-            onDrag = { change, _ ->
-                val state = active ?: return@detectDragGesturesAfterLongPress
-                change.consume()
+            onDrag = { change ->
+                val state = active ?: return@detectDragSelectAfterLongPress
                 val pos = change.position
                 val ids = latestOrderedIds
                 val target = listState.hitTestItemIndex(pos.y, ids) ?: state.lastTargetIndex
@@ -197,7 +241,6 @@ internal fun Modifier.dragSelectAfterLongPress(
                 active = state.copy(pointerOffset = pos, lastTargetIndex = target)
             },
             onDragEnd = { active = null },
-            onDragCancel = { active = null },
         )
     }
 }
@@ -251,10 +294,10 @@ internal fun Modifier.dragSelectAfterLongPress(
     }
 
     this.pointerInput(gridState, enabled) {
-        detectDragGesturesAfterLongPress(
+        detectDragSelectAfterLongPress(
             onDragStart = { startOffset ->
                 val ids = latestOrderedIds
-                val anchor = gridState.hitTestItemIndex(startOffset, ids) ?: return@detectDragGesturesAfterLongPress
+                val anchor = gridState.hitTestItemIndex(startOffset, ids) ?: return@detectDragSelectAfterLongPress false
                 val anchorId = ids[anchor]
                 val base = latestSelection()
                 val selectMode = anchorId !in base
@@ -267,10 +310,10 @@ internal fun Modifier.dragSelectAfterLongPress(
                     pointerOffset = startOffset,
                     lastTargetIndex = anchor,
                 )
+                true
             },
-            onDrag = { change, _ ->
-                val state = active ?: return@detectDragGesturesAfterLongPress
-                change.consume()
+            onDrag = { change ->
+                val state = active ?: return@detectDragSelectAfterLongPress
                 val pos = change.position
                 val ids = latestOrderedIds
                 val target = gridState.hitTestItemIndex(pos, ids) ?: state.lastTargetIndex
@@ -289,7 +332,6 @@ internal fun Modifier.dragSelectAfterLongPress(
                 active = state.copy(pointerOffset = pos, lastTargetIndex = target)
             },
             onDragEnd = { active = null },
-            onDragCancel = { active = null },
         )
     }
 }
