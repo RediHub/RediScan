@@ -12,7 +12,9 @@ The proprietary trained neural network models shipped in official RediScan relea
 
 Signed APKs containing the trained neural document-detection models are published at:
 
-https://github.com/RediHub/rediscan-releases
+- **GitHub Releases:** https://github.com/RediHub/rediscan-releases
+- **F-Droid Repository (F-Droid, Droid-ify, Neo Store):** https://fdroid.redisense.com
+  - Repo URL: `https://fdroid.redisense.com/repo?fingerprint=006D05525E354CC86B1ED7AD1A1A338F2F5982460E60823499AD214E65619D21`
 
 ## Building from Source
 
