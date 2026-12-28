@@ -22,12 +22,15 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
 
 /**
  * Proportional quadratic edge auto-scroll velocity (px/sec) for hold-and-drag multi-select.
@@ -152,6 +155,153 @@ private fun LazyGridState.hitTestItemIndex(pointerOffset: Offset, orderedIds: Li
     } ?: return null
     val key = chosen.key as? String ?: return null
     return orderedIds.indexOf(key).takeIf { it >= 0 }
+}
+
+private fun LazyGridState.hitTestDirectItemIndex(pointerOffset: Offset, orderedIds: List<String>): Int? {
+    val visible = layoutInfo.visibleItemsInfo
+    if (visible.isEmpty() || orderedIds.isEmpty()) return null
+    val contentX = pointerOffset.x
+    val contentY = pointerOffset.y + layoutInfo.viewportStartOffset
+    val direct = visible.firstOrNull { item ->
+        contentX >= item.offset.x &&
+            contentX <= item.offset.x + item.size.width &&
+            contentY >= item.offset.y &&
+            contentY <= item.offset.y + item.size.height
+    } ?: return null
+    val key = direct.key as? String ?: return null
+    return orderedIds.indexOf(key).takeIf { it >= 0 }
+}
+
+private data class ActiveDirectReorder(
+    val pageId: String,
+    val pointerOffset: Offset,
+)
+
+/**
+ * Unified long-press gesture for the document page grid (outside dedicated reorder mode):
+ * - Holding a page selects/toggles it immediately and consumes the release in
+ *   [PointerEventPass.Initial] so child clickables never fire on lift.
+ * - Dragging past a generous slop (from normal view on a multi-page doc) transitions smoothly
+ *   into dragging that page to reorder, with edge auto-scroll.
+ * - Releasing without ever crossing into another slot snaps back and keeps the page selected.
+ */
+@Composable
+internal fun Modifier.longPressSelectOrReorder(
+    gridState: LazyGridState,
+    orderedIds: () -> List<String>,
+    currentSelection: () -> Set<String>,
+    onSelectionChange: (Set<String>) -> Unit,
+    onReorderStart: (pageId: String) -> Unit,
+    onReorderDrag: (pageId: String, delta: Offset) -> Boolean,
+    onReorderEnd: (pageId: String, initialIndex: Int, everMovedSlot: Boolean, wasInSelectionMode: Boolean) -> Unit,
+    enabled: Boolean = true,
+): Modifier = composed {
+    if (!enabled) return@composed this
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val viewConfig = LocalViewConfiguration.current
+    val edgeZonePx = with(density) { 72.dp.toPx() }
+    val reorderSlopPx = max(viewConfig.touchSlop, with(density) { 16.dp.toPx() })
+    val latestOrderedIds by rememberUpdatedState(orderedIds)
+    val latestSelection by rememberUpdatedState(currentSelection)
+    val latestOnSelectionChange by rememberUpdatedState(onSelectionChange)
+    val latestOnReorderStart by rememberUpdatedState(onReorderStart)
+    val latestOnReorderDrag by rememberUpdatedState(onReorderDrag)
+    val latestOnReorderEnd by rememberUpdatedState(onReorderEnd)
+    var activeReorder by remember { mutableStateOf<ActiveDirectReorder?>(null) }
+    var everMovedSlotRef by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activeReorder != null, gridState) {
+        if (activeReorder == null) return@LaunchedEffect
+        var lastFrameNanos = 0L
+        while (activeReorder != null) {
+            withFrameNanos { frameNanos ->
+                val dtSec = if (lastFrameNanos == 0L) 0f else ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceAtMost(0.05f)
+                lastFrameNanos = frameNanos
+                val state = activeReorder ?: return@withFrameNanos
+                val viewportHeight = gridState.layoutInfo.viewportSize.height.toFloat()
+                val velocity = computeDragSelectEdgeVelocityPxPerSec(state.pointerOffset.y, viewportHeight, edgeZonePx)
+                if (velocity != 0f && dtSec > 0f) {
+                    val scrolled = gridState.dispatchRawDelta(velocity * dtSec)
+                    if (scrolled != 0f) {
+                        if (latestOnReorderDrag(state.pageId, Offset(0f, scrolled))) {
+                            everMovedSlotRef = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    this.pointerInput(gridState, enabled) {
+        var anchorPageId: String? = null
+        var initialIndex = -1
+        var wasInSelectionMode = false
+        var reorderEngaged = false
+        var accumulatedDrag = Offset.Zero
+
+        detectDragSelectAfterLongPress(
+            onDragStart = { startOffset ->
+                val ids = latestOrderedIds()
+                val anchor = gridState.hitTestDirectItemIndex(startOffset, ids)
+                    ?: return@detectDragSelectAfterLongPress false
+                val pageId = ids[anchor]
+                val base = latestSelection()
+                wasInSelectionMode = base.isNotEmpty()
+                val nextSelection = if (pageId in base) base - pageId else base + pageId
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                latestOnSelectionChange(nextSelection)
+                anchorPageId = pageId
+                initialIndex = anchor
+                reorderEngaged = false
+                everMovedSlotRef = false
+                accumulatedDrag = Offset.Zero
+                true
+            },
+            onDrag = { change ->
+                val pageId = anchorPageId ?: return@detectDragSelectAfterLongPress
+                val delta = change.positionChange()
+                if (!reorderEngaged) {
+                    accumulatedDrag += delta
+                    if (shouldEngageDirectReorder(
+                            wasInSelectionMode = wasInSelectionMode,
+                            pageCount = latestOrderedIds().size,
+                            accumulatedDrag = accumulatedDrag,
+                            slopPx = reorderSlopPx,
+                        )
+                    ) {
+                        reorderEngaged = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnReorderStart(pageId)
+                        activeReorder = ActiveDirectReorder(pageId = pageId, pointerOffset = change.position)
+                    }
+                } else {
+                    activeReorder = ActiveDirectReorder(pageId = pageId, pointerOffset = change.position)
+                    if (latestOnReorderDrag(pageId, delta)) {
+                        everMovedSlotRef = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                }
+            },
+            onDragEnd = {
+                val pageId = anchorPageId
+                val startIdx = initialIndex
+                val wasSelMode = wasInSelectionMode
+                val moved = everMovedSlotRef
+                val engaged = reorderEngaged
+                anchorPageId = null
+                initialIndex = -1
+                reorderEngaged = false
+                everMovedSlotRef = false
+                accumulatedDrag = Offset.Zero
+                activeReorder = null
+                if (pageId != null && engaged) {
+                    latestOnReorderEnd(pageId, startIdx, moved, wasSelMode)
+                }
+            },
+        )
+    }
 }
 
 @Composable

@@ -36,3 +36,43 @@ internal fun pageReorderDrag(
         ),
     )
 }
+
+/**
+ * Direct long-press reorder only engages when starting from normal view on a multi-page
+ * document and dragging past [slopPx] (larger than standard touchSlop to ignore thumb wobble).
+ */
+internal fun shouldEngageDirectReorder(
+    wasInSelectionMode: Boolean,
+    pageCount: Int,
+    accumulatedDrag: Offset,
+    slopPx: Float,
+): Boolean {
+    if (wasInSelectionMode || pageCount <= 1 || slopPx < 0f) return false
+    return accumulatedDrag.getDistance() >= slopPx
+}
+
+internal data class DirectReorderOutcome(
+    val commitReorder: Boolean,
+    val clearSelection: Boolean,
+)
+
+/**
+ * Decides whether releasing a direct long-press gesture commits a reorder and/or clears the
+ * initial selection. Accidental slight drift that never crosses into another slot keeps the
+ * page selected and does not commit.
+ */
+internal fun resolveDirectReorderOutcome(
+    wasInSelectionMode: Boolean,
+    initialIndex: Int,
+    finalIndex: Int,
+    everMovedSlot: Boolean,
+): DirectReorderOutcome {
+    if (wasInSelectionMode) {
+        return DirectReorderOutcome(commitReorder = false, clearSelection = false)
+    }
+    val positionChanged = finalIndex >= 0 && finalIndex != initialIndex
+    return DirectReorderOutcome(
+        commitReorder = positionChanged,
+        clearSelection = everMovedSlot || positionChanged,
+    )
+}

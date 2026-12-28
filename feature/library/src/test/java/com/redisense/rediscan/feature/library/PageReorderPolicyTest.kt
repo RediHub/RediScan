@@ -3,7 +3,9 @@ package com.redisense.rediscan.feature.library
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PageReorderPolicyTest {
@@ -71,6 +73,34 @@ class PageReorderPolicyTest {
         assertEquals(2, drag(2, Offset(400f, 0f)).index)
         assertEquals(0, drag(0, Offset(-400f, -400f)).index)
         assertEquals(PageReorderDrag(0, Offset(50f, 50f)), pageReorderDrag(0, 7, 3, IntSize.Zero, Offset(50f, 50f)))
+    }
+
+    @Test fun directReorderRespectsSlopSelectionModeAndSinglePage() {
+        assertFalse(shouldEngageDirectReorder(wasInSelectionMode = false, pageCount = 3, accumulatedDrag = Offset(10f, 5f), slopPx = 40f))
+        assertTrue(shouldEngageDirectReorder(wasInSelectionMode = false, pageCount = 3, accumulatedDrag = Offset(30f, 30f), slopPx = 40f))
+        assertFalse(shouldEngageDirectReorder(wasInSelectionMode = true, pageCount = 3, accumulatedDrag = Offset(100f, 100f), slopPx = 40f))
+        assertFalse(shouldEngageDirectReorder(wasInSelectionMode = false, pageCount = 1, accumulatedDrag = Offset(100f, 100f), slopPx = 40f))
+    }
+
+    @Test fun directReorderKeepsSelectionWhenPageNeverLeavesItsSlot() {
+        assertEquals(
+            DirectReorderOutcome(commitReorder = false, clearSelection = false),
+            resolveDirectReorderOutcome(wasInSelectionMode = false, initialIndex = 2, finalIndex = 2, everMovedSlot = false),
+        )
+    }
+
+    @Test fun directReorderCommitsAndClearsSelectionWhenMovedToNewSlot() {
+        assertEquals(
+            DirectReorderOutcome(commitReorder = true, clearSelection = true),
+            resolveDirectReorderOutcome(wasInSelectionMode = false, initialIndex = 2, finalIndex = 5, everMovedSlot = true),
+        )
+    }
+
+    @Test fun directReorderDraggedAwayAndBackClearsSelectionWithoutCommit() {
+        assertEquals(
+            DirectReorderOutcome(commitReorder = false, clearSelection = true),
+            resolveDirectReorderOutcome(wasInSelectionMode = false, initialIndex = 2, finalIndex = 2, everMovedSlot = true),
+        )
     }
 
     private fun drag(index: Int, offset: Offset) = pageReorderDrag(index, pages.size, 3, cell, offset)

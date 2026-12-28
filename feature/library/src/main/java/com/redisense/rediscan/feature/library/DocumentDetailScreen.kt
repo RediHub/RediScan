@@ -488,11 +488,46 @@ fun DocumentDetailScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .weight(1f)
-                    .dragSelectAfterLongPress(
+                    .longPressSelectOrReorder(
                         gridState = gridState,
-                        orderedIds = orderedPages.map { it.id },
+                        orderedIds = { orderedPages.map { it.id } },
                         currentSelection = { selectedIds },
                         onSelectionChange = viewModel::setSelectedIds,
+                        onReorderStart = { pageId ->
+                            draggedId = pageId
+                            dragOffset = Offset.Zero
+                        },
+                        onReorderDrag = { pageId, delta ->
+                            val currentIndex = orderedPages.indexOfFirst { it.id == pageId }
+                            if (currentIndex < 0) {
+                                false
+                            } else {
+                                val drag = pageReorderDrag(currentIndex, orderedPages.size, gridColumns, reorderCellSize, dragOffset + delta)
+                                val changed = drag.index != currentIndex
+                                if (changed) {
+                                    orderedPages = orderedPages.movePageToIndex(currentIndex, drag.index)
+                                }
+                                dragOffset = drag.offset
+                                changed
+                            }
+                        },
+                        onReorderEnd = { pageId, initialIndex, everMovedSlot, wasInSelectionMode ->
+                            val finalIndex = orderedPages.indexOfFirst { it.id == pageId }
+                            val outcome = resolveDirectReorderOutcome(
+                                wasInSelectionMode = wasInSelectionMode,
+                                initialIndex = initialIndex,
+                                finalIndex = finalIndex,
+                                everMovedSlot = everMovedSlot,
+                            )
+                            if (outcome.commitReorder) {
+                                viewModel.commitReorder(orderedPages.map { it.id })
+                            }
+                            if (outcome.clearSelection) {
+                                viewModel.clearSelection()
+                            }
+                            draggedId = null
+                            dragOffset = Offset.Zero
+                        },
                         enabled = !reorderMode,
                     )
                     .pointerInput(reorderMode) {
@@ -1257,7 +1292,11 @@ private fun PageCell(
     val currentOnDragEnd by rememberUpdatedState(onDragEnd)
 
     val selectionScale by animateFloatAsState(
-        targetValue = if (selected) 0.94f else 1f,
+        targetValue = when {
+            isDragging -> 1.04f
+            selected -> 0.94f
+            else -> 1f
+        },
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
         label = "pageSelectionScale",
     )
@@ -1299,15 +1338,9 @@ private fun PageCell(
             .clip(cardShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .border(borderWidth, borderColor, cardShape)
-            // Reorder is a dedicated mode (entered via the top bar's "Reorder" button) instead
-            // of overloading long-press to mean both "select" and "reorder" — the two used to
-            // run as independent gesture recognizers on the same touch stream (a plain
-            // .clickable next to a separate detectDragGesturesAfterLongPress), and a hold-then-
-            // release-without-moving satisfied BOTH at once, firing onClick (open preview) AND
-            // toggleSelected (the drag detector's no-movement fallback) for one gesture. Now
-            // each mode gets its own untangled gesture: outside reorder mode it's plain
-            // combinedClickable (tap vs long-press are mutually exclusive by construction); in
-            // reorder mode it's a plain drag with no click/long-click competing for the touch.
+            // Outside reorder mode, long-press select + drag-to-reorder is handled at the grid
+            // level in PointerEventPass.Initial (longPressSelectOrReorder) so release is consumed
+            // before child clickable sees it. Inside reorder mode, each cell handles plain drag.
             .then(
                 if (reorderMode) {
                     Modifier.pointerInput(page.id) {
