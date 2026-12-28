@@ -121,6 +121,9 @@ class AppUpdateManager @Inject constructor(
     private val _state = MutableStateFlow(buildInitialState())
     override val state: StateFlow<AppUpdateUiState> = _state.asStateFlow()
 
+    val isAppInForeground: Boolean
+        get() = imageImportTracker.appInForeground
+
     private fun buildInitialState(): AppUpdateUiState {
         val allowed = canRequestPackageInstalls()
         val stagedName = prefs.getString(KEY_STAGED_VERSION_NAME, null)

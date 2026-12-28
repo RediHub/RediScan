@@ -45,14 +45,24 @@ class UpdateStatusReceiver : BroadcastReceiver() {
                 val confirmIntent = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
                 if (confirmIntent != null) {
                     confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    val pendingIntent = PendingIntent.getActivity(
-                        context,
-                        ProgressNotifications.APP_UPDATE_NOTIFICATION_ID,
-                        confirmIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                    )
-                    ProgressNotifications.notifyAppUpdateReady(context, versionName, pendingIntent)
-                    Log.i(TAG, "Posted user-action notification for $versionName (session=$sessionId)")
+                    val launchedDirectly = if (manager?.isAppInForeground == true) {
+                        runCatching { context.startActivity(confirmIntent) }.isSuccess
+                    } else {
+                        false
+                    }
+                    if (launchedDirectly) {
+                        ProgressNotifications.cancelAppUpdate(context)
+                        Log.i(TAG, "Launched user-action confirm dialog directly for $versionName (session=$sessionId)")
+                    } else {
+                        val pendingIntent = PendingIntent.getActivity(
+                            context,
+                            ProgressNotifications.APP_UPDATE_NOTIFICATION_ID,
+                            confirmIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        )
+                        ProgressNotifications.notifyAppUpdateReady(context, versionName, pendingIntent)
+                        Log.i(TAG, "Posted user-action notification for $versionName (session=$sessionId)")
+                    }
                 } else {
                     Log.w(TAG, "STATUS_PENDING_USER_ACTION missing EXTRA_INTENT (session=$sessionId)")
                 }
