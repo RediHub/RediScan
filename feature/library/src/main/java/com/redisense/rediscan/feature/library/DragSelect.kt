@@ -22,8 +22,8 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
+import androidx.compose.ui.input.pointer.positionChangedIgnoreConsumed
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -111,8 +111,9 @@ private suspend fun PointerInputScope.detectDragSelectAfterLongPress(
                     change.consume()
                     break
                 }
+                val moved = change.positionChangedIgnoreConsumed()
                 change.consume()
-                if (change.positionChanged()) {
+                if (moved) {
                     onDrag(change)
                 }
             }
@@ -261,7 +262,7 @@ internal fun Modifier.longPressSelectOrReorder(
             },
             onDrag = { change ->
                 val pageId = anchorPageId ?: return@detectDragSelectAfterLongPress
-                val delta = change.positionChange()
+                val delta = change.positionChangeIgnoreConsumed()
                 if (!reorderEngaged) {
                     accumulatedDrag += delta
                     if (shouldEngageDirectReorder(
@@ -275,6 +276,9 @@ internal fun Modifier.longPressSelectOrReorder(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         latestOnReorderStart(pageId)
                         activeReorder = ActiveDirectReorder(pageId = pageId, pointerOffset = change.position)
+                        if (latestOnReorderDrag(pageId, accumulatedDrag)) {
+                            everMovedSlotRef = true
+                        }
                     }
                 } else {
                     activeReorder = ActiveDirectReorder(pageId = pageId, pointerOffset = change.position)

@@ -226,6 +226,7 @@ private fun SettingsScreenContent(
                                 "${st.versionName} ready — tap to install"
                             }
                         }
+                        is AppUpdateStatus.Installing -> "Installing ${st.versionName}…"
                         is AppUpdateStatus.UpToDate -> {
                             if (appUpdateState.unknownSourcesAllowed) "Up to date · Automatic updates on"
                             else "Up to date · Enable app installs"
@@ -250,7 +251,10 @@ private fun SettingsScreenContent(
                                 runCatching { context.startActivity(intent) }
                             } else if (appUpdateState.status is AppUpdateStatus.ReadyToInstall) {
                                 viewModel.installStagedUpdateNow()
-                            } else {
+                            } else if (appUpdateState.status !is AppUpdateStatus.Checking &&
+                                appUpdateState.status !is AppUpdateStatus.Downloading &&
+                                appUpdateState.status !is AppUpdateStatus.Installing
+                            ) {
                                 viewModel.checkForUpdates()
                             }
                         },

@@ -669,14 +669,17 @@ fun LibraryScreen(
             val bannerVersion = when (updateStatus) {
                 is AppUpdateStatus.Downloading -> updateStatus.versionName
                 is AppUpdateStatus.ReadyToInstall -> updateStatus.versionName
+                is AppUpdateStatus.Installing -> updateStatus.versionName
                 else -> null
             }
             if (bannerVersion != null && dismissedUpdateVersion != bannerVersion) {
                 val downloading = updateStatus as? AppUpdateStatus.Downloading
+                val installing = updateStatus as? AppUpdateStatus.Installing
                 AppUpdateBanner(
                     versionName = bannerVersion,
                     isDownloading = downloading != null,
-                    progress = downloading?.progress,
+                    isInstalling = installing != null,
+                    progress = downloading?.progress ?: installing?.progress,
                     onInstall = viewModel::installStagedUpdate,
                     onDismiss = { dismissedUpdateVersion = bannerVersion },
                 )
@@ -1270,17 +1273,19 @@ private fun ImportProgressBanner(state: ImportBannerState, onPause: () -> Unit, 
 private fun AppUpdateBanner(
     versionName: String,
     isDownloading: Boolean,
+    isInstalling: Boolean,
     progress: Float?,
     onInstall: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val determinate = isDownloading && progress != null
+    val isBusy = isDownloading || isInstalling
+    val determinate = isBusy && progress != null
     val animatedProgress by animateFloatAsState(
         targetValue = (progress ?: 0f).coerceIn(0f, 1f),
         animationSpec = tween(220),
         label = "updateInstallRingProgress",
     )
-    val indeterminatePhase = if (isDownloading && progress == null) {
+    val indeterminatePhase = if (isBusy && progress == null) {
         val transition = rememberInfiniteTransition(label = "updateInstallRingIndeterminate")
         transition.animateFloat(
             initialValue = 0f,
@@ -1309,7 +1314,11 @@ private fun AppUpdateBanner(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = if (isDownloading) "Downloading $versionName" else "Update $versionName ready",
+            text = when {
+                isInstalling -> "Installing $versionName…"
+                isDownloading -> "Downloading $versionName"
+                else -> "Update $versionName ready"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = RsTokens.TextPrimary,
             maxLines = 1,
@@ -1320,10 +1329,10 @@ private fun AppUpdateBanner(
             modifier = Modifier
                 .height(30.dp)
                 .clip(CircleShape)
-                .background(RsTokens.PrimaryBlue.copy(alpha = if (isDownloading) 0.35f else 1f))
+                .background(RsTokens.PrimaryBlue.copy(alpha = if (isBusy) 0.35f else 1f))
                 .drawWithContent {
                     drawContent()
-                    if (isDownloading) {
+                    if (isBusy) {
                         val strokePx = 1.75.dp.toPx()
                         val inset = strokePx / 2f
                         val w = size.width
@@ -1384,15 +1393,15 @@ private fun AppUpdateBanner(
                         }
                     }
                 }
-                .clickable(enabled = !isDownloading, onClick = onInstall)
+                .clickable(enabled = !isBusy, onClick = onInstall)
                 .padding(horizontal = 14.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "Install",
+                text = if (isInstalling) "Installing…" else "Install",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = if (isDownloading) Color.White.copy(alpha = 0.65f) else Color.White,
+                color = if (isBusy) Color.White.copy(alpha = 0.65f) else Color.White,
                 maxLines = 1,
             )
         }

@@ -8,6 +8,7 @@ sealed interface AppUpdateStatus {
     data object UpToDate : AppUpdateStatus
     data class Downloading(val versionName: String, val progress: Float? = null) : AppUpdateStatus
     data class ReadyToInstall(val versionName: String) : AppUpdateStatus
+    data class Installing(val versionName: String, val progress: Float? = null) : AppUpdateStatus
     data class Error(val message: String) : AppUpdateStatus
 }
 

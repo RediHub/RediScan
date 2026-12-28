@@ -176,10 +176,18 @@ class AppUpdateManager @Inject constructor(
             cleanupUpdateCacheFiles(context)
             ProgressNotifications.cancelAppUpdate(context)
             _state.update { it.copy(status = AppUpdateStatus.UpToDate) }
+        } else if (_state.value.status is AppUpdateStatus.Installing) {
+            val stagedSessionId = prefs.getInt(KEY_STAGED_SESSION_ID, -1)
+            if (stagedSessionId < 0 || !hasActiveSession(stagedSessionId)) {
+                clearStagedState(abandonSession = false)
+                _state.update { it.copy(status = AppUpdateStatus.Idle) }
+            }
         }
         val lastChecked = prefs.getLong(KEY_LAST_CHECKED_AT_MS, 0L)
         val status = _state.value.status
-        val inFlight = status is AppUpdateStatus.Checking || status is AppUpdateStatus.Downloading
+        val inFlight = status is AppUpdateStatus.Checking ||
+            status is AppUpdateStatus.Downloading ||
+            status is AppUpdateStatus.Installing
         if (!BuildConfig.DEBUG && !inFlight && System.currentTimeMillis() - lastChecked >= LAUNCH_CHECK_THROTTLE_MS) {
             scope.launch { checkAndStage(manual = false) }
         }
@@ -348,6 +356,7 @@ class AppUpdateManager @Inject constructor(
     }
 
     private suspend fun tryCommitIfIdleLocked(forceImmediate: Boolean) {
+        if (_state.value.status is AppUpdateStatus.Installing) return
         val sessionId = prefs.getInt(KEY_STAGED_SESSION_ID, -1)
         val versionCode = prefs.getLong(KEY_STAGED_VERSION_CODE, -1L)
         val versionName = prefs.getString(KEY_STAGED_VERSION_NAME, null)
@@ -411,6 +420,7 @@ class AppUpdateManager @Inject constructor(
         } else {
             prefs.edit().remove(KEY_MANUAL_INSTALL_AT_MS).commit()
         }
+        _state.update { it.copy(status = AppUpdateStatus.Installing(versionName)) }
         commitSession(sessionId, versionName)
     }
 
