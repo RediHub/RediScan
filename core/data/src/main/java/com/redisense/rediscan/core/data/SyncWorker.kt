@@ -4,7 +4,6 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
-import android.os.SystemClock
 import android.util.Log
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
@@ -17,7 +16,6 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -38,7 +36,6 @@ class SyncWorker @AssistedInject constructor(
 
     private companion object {
         const val TAG = "SyncWorker"
-        const val PROMOTE_DELAY_MS = 1_500L
         val ACTIVE_TRANSFER_PHASES = setOf(
             "Uploading",
             "Downloading changes",
@@ -72,7 +69,6 @@ class SyncWorker @AssistedInject constructor(
     }
 
     override suspend fun doWork(): Result = coroutineScope {
-        val startElapsedMs = SystemClock.elapsedRealtime()
         var promoted = false
         var fgsDenied = false
 
@@ -103,17 +99,9 @@ class SyncWorker @AssistedInject constructor(
             syncRunner.progress.collect { p ->
                 if (p == null) return@collect
                 val activeTransfer = p.total > 0 && p.phase in ACTIVE_TRANSFER_PHASES
-                val elapsedLongEnough = SystemClock.elapsedRealtime() - startElapsedMs > PROMOTE_DELAY_MS
-                if (promoted || fgsDenied || activeTransfer || elapsedLongEnough) {
+                if (promoted || fgsDenied || activeTransfer) {
                     ensurePromotedOrNotify(p)
                 }
-            }
-        }
-        val timerJob = launch {
-            delay(PROMOTE_DELAY_MS)
-            val p = syncRunner.progress.value
-            if (p != null && !promoted && !fgsDenied) {
-                ensurePromotedOrNotify(p)
             }
         }
 
@@ -132,7 +120,6 @@ class SyncWorker @AssistedInject constructor(
             Log.w(TAG, "runOnce failed with unexpected exception: ${e.message}", e)
             Result.retry()
         } finally {
-            timerJob.cancel()
             progressJob.cancel()
             ProgressNotifications.cancel(context, ProgressNotifications.SYNC_NOTIFICATION_ID)
         }
