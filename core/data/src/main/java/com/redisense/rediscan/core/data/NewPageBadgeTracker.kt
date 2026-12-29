@@ -34,6 +34,11 @@ class NewPageBadgeTracker @Inject constructor() {
         _newPageIds.update { it - pageId }
     }
 
+    fun clearPages(pageIds: Set<String>) {
+        if (pageIds.isEmpty()) return
+        _newPageIds.update { it - pageIds }
+    }
+
     fun markDocumentNew(docId: String) {
         if (docId.isBlank()) return
         _newDocumentIds.update { it + docId }

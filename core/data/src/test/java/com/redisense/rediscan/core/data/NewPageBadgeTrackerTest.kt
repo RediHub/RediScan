@@ -66,4 +66,19 @@ class NewPageBadgeTrackerTest {
         tracker.consumeRevealDocument("doc-1")
         assertEquals(null, tracker.pendingRevealDocumentId.value)
     }
+
+    @Test
+    fun clearPagesRemovesOnlySpecifiedIds() {
+        val tracker = NewPageBadgeTracker()
+        tracker.markNew("p1")
+        tracker.markNew("p2")
+        tracker.markNew("p3")
+        tracker.markNew("other-doc-p1")
+
+        tracker.clearPages(emptySet())
+        assertEquals(setOf("p1", "p2", "p3", "other-doc-p1"), tracker.newPageIds.value)
+
+        tracker.clearPages(setOf("p1", "p3", "non-existent"))
+        assertEquals(setOf("p2", "other-doc-p1"), tracker.newPageIds.value)
+    }
 }

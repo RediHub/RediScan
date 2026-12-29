@@ -1,6 +1,7 @@
 package com.redisense.rediscan.core.data
 
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -9,6 +10,7 @@ import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Shared progress-notification plumbing for background work (Import, OCR backfill, capture
@@ -34,7 +36,8 @@ object ProgressNotifications {
     // Throttle: without this, a caller reporting per-page progress (e.g. a 400-page import)
     // rebuilds+reposts a Notification on every single page, which visibly flickers/jitters in
     // the shade — `setOnlyAlertOnce` only suppresses sound/vibration, not the visual re-render.
-    private val lastPostAtMs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    private val lastPostAtMs = ConcurrentHashMap<Int, Long>()
+    private val activeNotificationIds = ConcurrentHashMap.newKeySet<Int>()
     private const val MIN_INTERVAL_MS = 400L
 
     fun ensureChannel(context: Context) {
@@ -74,12 +77,67 @@ object ProgressNotifications {
             .setProgress(if (indeterminate) 0 else total, current, indeterminate)
             .apply { if (contentIntent != null) setContentIntent(contentIntent) }
             .build()
+        activeNotificationIds.add(notificationId)
         NotificationManagerCompat.from(context).notify(notificationId, notification)
+    }
+
+    fun buildSyncForegroundNotification(
+        context: Context,
+        phase: String,
+        done: Int,
+        total: Int,
+    ): Notification {
+        ensureChannel(context)
+        val launchIntent = Intent().apply {
+            setClassName(context.packageName, "com.redisense.rediscan.app.MainActivity")
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            SYNC_NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val indeterminate = total <= 0
+        val text = when {
+            !indeterminate -> "$phase · $done of $total"
+            done > 0 -> "$phase · $done done"
+            else -> phase
+        }
+        return NotificationCompat.Builder(context, CHANNEL_ID)
+            .setContentTitle("Syncing")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(if (indeterminate) 0 else total, done, indeterminate)
+            .setContentIntent(pendingIntent)
+            .build()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun notifySyncProgress(
+        context: Context,
+        phase: String,
+        done: Int,
+        total: Int,
+    ) {
+        val now = System.currentTimeMillis()
+        val isFinal = total > 0 && done >= total
+        if (!isFinal && now - (lastPostAtMs[SYNC_NOTIFICATION_ID] ?: 0L) < MIN_INTERVAL_MS) return
+        lastPostAtMs[SYNC_NOTIFICATION_ID] = now
+        activeNotificationIds.add(SYNC_NOTIFICATION_ID)
+        NotificationManagerCompat.from(context).notify(
+            SYNC_NOTIFICATION_ID,
+            buildSyncForegroundNotification(context, phase, done, total),
+        )
     }
 
     fun cancel(context: Context, notificationId: Int) {
         lastPostAtMs.remove(notificationId) // so the next run's first post isn't wrongly throttled by a stale timestamp
-        NotificationManagerCompat.from(context).cancel(notificationId)
+        if (activeNotificationIds.remove(notificationId)) {
+            NotificationManagerCompat.from(context).cancel(notificationId)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -108,11 +166,12 @@ object ProgressNotifications {
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
+        activeNotificationIds.add(IMAGE_IMPORT_READY_NOTIFICATION_ID)
         NotificationManagerCompat.from(context).notify(IMAGE_IMPORT_READY_NOTIFICATION_ID, notification)
     }
 
     fun cancelImportReadyForReview(context: Context) {
-        NotificationManagerCompat.from(context).cancel(IMAGE_IMPORT_READY_NOTIFICATION_ID)
+        cancel(context, IMAGE_IMPORT_READY_NOTIFICATION_ID)
     }
 
     fun notifyImportPreparing(context: Context, current: Int, total: Int) {
@@ -152,6 +211,7 @@ object ProgressNotifications {
             .setOnlyAlertOnce(true)
             .setContentIntent(confirmIntent)
             .build()
+        activeNotificationIds.add(APP_UPDATE_NOTIFICATION_ID)
         NotificationManagerCompat.from(context).notify(APP_UPDATE_NOTIFICATION_ID, notification)
     }
 
@@ -183,11 +243,12 @@ object ProgressNotifications {
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .build()
+        activeNotificationIds.add(APP_UPDATE_NOTIFICATION_ID)
         NotificationManagerCompat.from(context).notify(APP_UPDATE_NOTIFICATION_ID, notification)
     }
 
     fun cancelAppUpdate(context: Context) {
-        NotificationManagerCompat.from(context).cancel(APP_UPDATE_NOTIFICATION_ID)
+        cancel(context, APP_UPDATE_NOTIFICATION_ID)
     }
 
     @SuppressLint("MissingPermission")
@@ -226,6 +287,7 @@ object ProgressNotifications {
             .setProgress(if (indeterminate) 0 else 100, pct, indeterminate)
             .setContentIntent(pendingIntent)
             .build()
+        activeNotificationIds.add(APP_UPDATE_DOWNLOADING_NOTIFICATION_ID)
         NotificationManagerCompat.from(context).notify(APP_UPDATE_DOWNLOADING_NOTIFICATION_ID, notification)
     }
 
@@ -266,10 +328,11 @@ object ProgressNotifications {
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .build()
+        activeNotificationIds.add(APP_UPDATED_NOTIFICATION_ID)
         NotificationManagerCompat.from(context).notify(APP_UPDATED_NOTIFICATION_ID, notification)
     }
 
     fun cancelAppUpdated(context: Context) {
-        NotificationManagerCompat.from(context).cancel(APP_UPDATED_NOTIFICATION_ID)
+        cancel(context, APP_UPDATED_NOTIFICATION_ID)
     }
 }

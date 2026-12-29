@@ -325,8 +325,15 @@ object SyncEngine {
             provider.pollChanges(provider.initialCursor())
         }
         logD("runOnce: pollChanges returned ${batch.dirtyPaths.size} dirty paths")
-        if (!isFirstSyncEver && !isManual && batch.dirtyPaths.any { it.startsWith(".scandoc/devices/") }) {
-            syncDeviceRegistry(provider, opLog, tracker, deviceId, deviceDisplayName, deviceType, trustedClock.now(), force = true)
+        val ownDevicePath = ".scandoc/devices/$deviceId.json"
+        val peerDeviceChanged = batch.dirtyPaths.any {
+            it.startsWith(".scandoc/devices/") && it != ownDevicePath
+        }
+        if (!isFirstSyncEver && !isManual && peerDeviceChanged) {
+            syncDeviceRegistry(
+                provider, opLog, tracker, deviceId, deviceDisplayName, deviceType,
+                trustedClock.now(), force = true, publishOwn = false,
+            )
         }
 
         tracker.setPhase("Downloading changes")
@@ -380,40 +387,71 @@ object SyncEngine {
             null
         }
 
+        // Persist nextCursor immediately once segments are recorded and materialized, before
+        // potentially long thumb/blob/OCR downloads, so an interruption mid-transfer never forces
+        // the next sync to re-poll the old cursor and re-download already-applied segments.
+        if (!anySegmentFetchFailed) {
+            metaStore.save(
+                SyncState(
+                    cursor = batch.nextCursor,
+                    lastHlc = hlcClock.last.toString(),
+                    lastPushedSeq = lastPushedSeq,
+                    lastCheckpointAt = state.lastCheckpointAt,
+                ),
+            )
+        }
+
         // SPEC §10.3 step 4 / §11 step 6 — "fetch thumbnails eagerly," named twice, not optional.
         // Full-res blobs fetched eagerly too (not just on open) so a restored/bootstrapped
         // device's library is immediately usable, not just its thumbnails.
         // Scoped to pages touched by THIS run's pull only — a new device's library must render
         // in seconds, not after a full-library sweep.
         val lastSweep = synchronized(lastMissingSweep) { lastMissingSweep[provider] }
-        if (isFirstSyncEver || isManual || lastSweep == null || now - lastSweep >= MISSING_SWEEP_TTL_MILLIS) {
+        val ranMissingSweep = isFirstSyncEver || isManual || lastSweep == null || now - lastSweep >= MISSING_SWEEP_TTL_MILLIS
+        if (ranMissingSweep) {
             touchedPageIds.addAll(blobPort.loadMissingPageIds())
+        }
+        var anyTransferFailed = false
+        try {
+            val thumbTargets = touchedPageIds.mapNotNull { pageId -> blobPort.needsThumbFetch(pageId)?.let { pageId to it } }
+            if (thumbTargets.isNotEmpty()) {
+                tracker.setPhase("Downloading thumbnails")
+                if (fetchThumbsForTouchedPages(provider, blobPort, thumbTargets, tracker)) {
+                    anyTransferFailed = true
+                }
+            }
+            logD("runOnce: fetched thumbs")
+            val blobTargets = touchedPageIds.mapNotNull { pageId -> blobPort.needsBlobFetch(pageId)?.let { pageId to it } }
+            val fetchDocPaths = if (blobTargets.isNotEmpty()) {
+                val fetchState = finalState
+                    ?: Materializer.materialize(opLog.loadAllOps() + bootstrap.neverSeededHistoryOps, seed = bootstrapSeed)
+                PathReconciler.computePaths(fetchState)
+            } else {
+                emptyMap()
+            }
+            val resolvableBlobTargets = blobTargets.filter { (_, pending) -> fetchDocPaths[pending.docId] != null }
+            if (resolvableBlobTargets.isNotEmpty()) {
+                tracker.setPhase("Downloading pages")
+                if (fetchBlobsForTouchedPages(provider, blobPort, resolvableBlobTargets, fetchDocPaths, tracker, docTracker)) {
+                    anyTransferFailed = true
+                }
+            }
+            logD("runOnce: fetched blobs")
+            val ocrTargets = touchedPageIds.mapNotNull { pageId -> blobPort.needsOcrSidecarFetch(pageId)?.let { pageId to it } }
+            if (ocrTargets.isNotEmpty()) {
+                tracker.setPhase("Downloading OCR")
+                if (fetchOcrSidecarsForTouchedPages(provider, blobPort, ocrTargets, tracker)) {
+                    anyTransferFailed = true
+                }
+            }
+        } catch (e: CancellationException) {
+            synchronized(lastMissingSweep) { lastMissingSweep.remove(provider) }
+            throw e
+        }
+        if (anyTransferFailed) {
+            synchronized(lastMissingSweep) { lastMissingSweep.remove(provider) }
+        } else if (ranMissingSweep) {
             synchronized(lastMissingSweep) { lastMissingSweep[provider] = now }
-        }
-        val thumbTargets = touchedPageIds.mapNotNull { pageId -> blobPort.needsThumbFetch(pageId)?.let { pageId to it } }
-        if (thumbTargets.isNotEmpty()) {
-            tracker.setPhase("Downloading thumbnails")
-            fetchThumbsForTouchedPages(provider, blobPort, thumbTargets, tracker)
-        }
-        logD("runOnce: fetched thumbs")
-        val blobTargets = touchedPageIds.mapNotNull { pageId -> blobPort.needsBlobFetch(pageId)?.let { pageId to it } }
-        val fetchDocPaths = if (blobTargets.isNotEmpty()) {
-            val fetchState = finalState
-                ?: Materializer.materialize(opLog.loadAllOps() + bootstrap.neverSeededHistoryOps, seed = bootstrapSeed)
-            PathReconciler.computePaths(fetchState)
-        } else {
-            emptyMap()
-        }
-        val resolvableBlobTargets = blobTargets.filter { (_, pending) -> fetchDocPaths[pending.docId] != null }
-        if (resolvableBlobTargets.isNotEmpty()) {
-            tracker.setPhase("Downloading pages")
-            fetchBlobsForTouchedPages(provider, blobPort, resolvableBlobTargets, fetchDocPaths, tracker, docTracker)
-        }
-        logD("runOnce: fetched blobs")
-        val ocrTargets = touchedPageIds.mapNotNull { pageId -> blobPort.needsOcrSidecarFetch(pageId)?.let { pageId to it } }
-        if (ocrTargets.isNotEmpty()) {
-            tracker.setPhase("Downloading OCR")
-            fetchOcrSidecarsForTouchedPages(provider, blobPort, ocrTargets, tracker)
         }
         val sigTargets = blobPort.signaturesNeedingBlobFetch()
         if (sigTargets.isNotEmpty()) {
@@ -483,17 +521,20 @@ object SyncEngine {
      */
     private suspend fun syncDeviceRegistry(
         provider: SyncProvider, opLog: OpLogPort, tracker: SyncProgressTracker, deviceId: String, displayName: String, deviceType: String, now: Long, force: Boolean,
+        publishOwn: Boolean = true,
     ) {
         val lastRun = synchronized(lastDeviceRegistrySync) { lastDeviceRegistrySync[provider] }
         if (!force && lastRun != null && now - lastRun < DEVICE_REGISTRY_TTL_MILLIS) return
         tracker.setPhase("Checking devices")
-        try {
-            val json = checkpointJson.encodeToString(DeviceInfoPayload.serializer(), DeviceInfoPayload(displayName, now, deviceType))
-            provider.putDeviceInfo(deviceId, json.toByteArray(Charsets.UTF_8))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logW("syncDeviceRegistry: failed to publish device info: ${e.message}", e)
+        if (publishOwn) {
+            try {
+                val json = checkpointJson.encodeToString(DeviceInfoPayload.serializer(), DeviceInfoPayload(displayName, now, deviceType))
+                provider.putDeviceInfo(deviceId, json.toByteArray(Charsets.UTF_8))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logW("syncDeviceRegistry: failed to publish device info: ${e.message}", e)
+            }
         }
         val devices = try {
             withTimeoutOrNull(DEVICE_REGISTRY_TIMEOUT_MILLIS) {
@@ -927,9 +968,10 @@ object SyncEngine {
         blobPort: BlobPort,
         targets: List<Pair<String, OcrFetchTarget>>,
         tracker: SyncProgressTracker,
-    ) {
+    ): Boolean {
         tracker.addToTotal(targets.size)
-        if (targets.isEmpty()) return
+        if (targets.isEmpty()) return false
+        val failed = java.util.concurrent.atomic.AtomicBoolean(false)
         val sem = Semaphore(SMALL_FILE_CONCURRENCY)
         coroutineScope {
             targets.map { (pageId, target) ->
@@ -945,6 +987,7 @@ object SyncEngine {
                             blobPort.clearMissingOcrHash(pageId)
                         } catch (e: Exception) {
                             // best-effort, skip — page just stays unsearchable until a future sync or an on-demand fetch
+                            failed.set(true)
                             logW("fetchOcrSidecarsForTouchedPages: failed for page $pageId: ${e.message}", e)
                         } finally {
                             tracker.tick()
@@ -953,6 +996,7 @@ object SyncEngine {
                 }
             }.awaitAll()
         }
+        return failed.get()
     }
 
     private suspend fun fetchThumbsForTouchedPages(
@@ -960,9 +1004,10 @@ object SyncEngine {
         blobPort: BlobPort,
         targets: List<Pair<String, ThumbFetchTarget>>,
         tracker: SyncProgressTracker,
-    ) {
+    ): Boolean {
         tracker.addToTotal(targets.size)
-        if (targets.isEmpty()) return
+        if (targets.isEmpty()) return false
+        val failed = java.util.concurrent.atomic.AtomicBoolean(false)
         val sem = Semaphore(SMALL_FILE_CONCURRENCY)
         coroutineScope {
             targets.map { (pageId, target) ->
@@ -975,6 +1020,7 @@ object SyncEngine {
                             throw e
                         } catch (e: Exception) {
                             // best-effort, skip — this page just stays blank until opened
+                            failed.set(true)
                             logW("fetchThumbsForTouchedPages: failed for page $pageId: ${e.message}", e)
                         } finally {
                             tracker.tick()
@@ -983,6 +1029,7 @@ object SyncEngine {
                 }
             }.awaitAll()
         }
+        return failed.get()
     }
 
     private suspend fun fetchBlobsForTouchedPages(
@@ -992,9 +1039,10 @@ object SyncEngine {
         docPaths: Map<String, String>,
         tracker: SyncProgressTracker,
         docTracker: DocProgressTracker,
-    ) {
+    ): Boolean {
         tracker.addToTotal(targets.size)
-        if (targets.isEmpty()) return
+        if (targets.isEmpty()) return false
+        val failed = java.util.concurrent.atomic.AtomicBoolean(false)
         docTracker.registerBatch(targets.map { it.second.docId })
         val sem = Semaphore(CONCURRENCY)
         coroutineScope {
@@ -1014,6 +1062,7 @@ object SyncEngine {
                             throw e
                         } catch (e: Exception) {
                             // best-effort, skip — PageBlobFetcher's on-demand path covers it when the page is opened
+                            failed.set(true)
                             logW("fetchBlobsForTouchedPages: failed for page $pageId: ${e.message}", e)
                         } finally {
                             tracker.tick()
@@ -1023,6 +1072,7 @@ object SyncEngine {
                 }
             }.awaitAll()
         }
+        return failed.get()
     }
 
     private suspend fun uploadBytes(provider: SyncProvider, path: String, bytes: ByteArray) {

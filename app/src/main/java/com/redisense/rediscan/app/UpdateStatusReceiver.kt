@@ -54,6 +54,7 @@ class UpdateStatusReceiver : BroadcastReceiver() {
                         ProgressNotifications.cancelAppUpdate(context)
                         Log.i(TAG, "Launched user-action confirm dialog directly for $versionName (session=$sessionId)")
                     } else {
+                        manager?.onPendingUserAction(versionName)
                         val pendingIntent = PendingIntent.getActivity(
                             context,
                             ProgressNotifications.APP_UPDATE_NOTIFICATION_ID,

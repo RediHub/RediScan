@@ -973,12 +973,19 @@ class SyncEngineTest {
         SyncEngine.runOnce(provider, hlcClock, trustedClock, store, opLog, blobPort, "dev1", isManual = false)
         assertEquals(1, provider.listDevicesCalls)
 
-        // Auto sync within 15 min TTL with a peer device.json dirty path refreshes immediately.
+        // Auto sync within 15 min TTL with a peer device.json dirty path refreshes read-only (does not re-publish own device info).
         clock.wallClockMillis = 70_000L
         provider.dirtyPaths = listOf(".scandoc/devices/peer-2.json")
         SyncEngine.runOnce(provider, hlcClock, trustedClock, store, opLog, blobPort, "dev1", isManual = false)
         assertEquals(2, provider.listDevicesCalls)
-        assertEquals(2, provider.putDeviceInfoCalls)
+        assertEquals(1, provider.putDeviceInfoCalls)
+
+        // Dirty path for this device's own device.json must NOT trigger a refresh loop.
+        clock.wallClockMillis = 130_000L
+        provider.dirtyPaths = listOf(".scandoc/devices/dev1.json")
+        SyncEngine.runOnce(provider, hlcClock, trustedClock, store, opLog, blobPort, "dev1", isManual = false)
+        assertEquals(2, provider.listDevicesCalls)
+        assertEquals(1, provider.putDeviceInfoCalls)
     }
 
     @Test

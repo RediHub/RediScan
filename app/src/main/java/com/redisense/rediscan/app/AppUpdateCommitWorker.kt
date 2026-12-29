@@ -19,7 +19,7 @@ class AppUpdateCommitWorker @AssistedInject constructor(
     }
 
     override suspend fun doWork(): Result {
-        appUpdateManager.tryCommitIfIdle(forceImmediate = false)
-        return Result.success()
+        val outcome = appUpdateManager.tryCommitIfIdle(forceImmediate = false)
+        return if (outcome == AppUpdateManager.CommitOutcome.DEFERRED_BUSY) Result.retry() else Result.success()
     }
 }

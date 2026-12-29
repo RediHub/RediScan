@@ -210,7 +210,7 @@ class SettingsViewModel @Inject constructor(
         _status.value = SyncStatus.Syncing
         viewModelScope.launch {
             try {
-                syncRunner.runOnce(isManual = true)
+                syncRunner.runManualSync()
                 _status.value = SyncStatus.Done
             } catch (e: Exception) {
                 _status.value = SyncStatus.Error(e.message ?: "Sync failed")

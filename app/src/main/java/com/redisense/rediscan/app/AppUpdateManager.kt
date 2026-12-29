@@ -25,7 +25,10 @@ import com.redisense.rediscan.core.data.decodeImportCheckpoint
 import com.redisense.rediscan.core.data.hasIncompleteImport
 import com.redisense.rediscan.feature.capture.CameraController
 import dagger.hilt.android.qualifiers.ApplicationContext
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import java.io.BufferedInputStream
@@ -64,8 +67,14 @@ class AppUpdateManager @Inject constructor(
     private val pageOcrQueue: PageOcrQueue,
 ) : AppUpdatePort {
 
+    enum class CommitOutcome {
+        COMMITTED_OR_NO_WORK,
+        DEFERRED_BUSY,
+    }
+
     companion object {
         private const val TAG = "AppUpdateManager"
+        private const val IMMEDIATE_CHECK_WORK_NAME = "app_update_check_now"
         internal const val PREFS_NAME = "app_update"
         internal const val KEY_STAGED_SESSION_ID = "staged_session_id"
         internal const val KEY_STAGED_VERSION_CODE = "staged_version_code"
@@ -138,7 +147,7 @@ class AppUpdateManager @Inject constructor(
         return AppUpdateUiState(
             status = status,
             unknownSourcesAllowed = allowed,
-            canInstallSilently = allowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+            canInstallSilently = allowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ownsInstall(),
             lastCheckedAtMs = lastChecked,
         )
     }
@@ -148,7 +157,7 @@ class AppUpdateManager @Inject constructor(
         _state.update {
             it.copy(
                 unknownSourcesAllowed = allowed,
-                canInstallSilently = allowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+                canInstallSilently = allowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ownsInstall(),
             )
         }
     }
@@ -178,9 +187,13 @@ class AppUpdateManager @Inject constructor(
             _state.update { it.copy(status = AppUpdateStatus.UpToDate) }
         } else if (_state.value.status is AppUpdateStatus.Installing) {
             val stagedSessionId = prefs.getInt(KEY_STAGED_SESSION_ID, -1)
-            if (stagedSessionId < 0 || !hasActiveSession(stagedSessionId)) {
+            val stagedName = prefs.getString(KEY_STAGED_VERSION_NAME, null)
+            if (stagedSessionId < 0 || stagedName.isNullOrBlank() || !hasActiveSession(stagedSessionId)) {
                 clearStagedState(abandonSession = false)
                 _state.update { it.copy(status = AppUpdateStatus.Idle) }
+            } else {
+                // If the OS had silently installed this session, the old process would already have been replaced.
+                _state.update { it.copy(status = AppUpdateStatus.ReadyToInstall(stagedName)) }
             }
         }
         val lastChecked = prefs.getLong(KEY_LAST_CHECKED_AT_MS, 0L)
@@ -189,7 +202,20 @@ class AppUpdateManager @Inject constructor(
             status is AppUpdateStatus.Downloading ||
             status is AppUpdateStatus.Installing
         if (!BuildConfig.DEBUG && !inFlight && System.currentTimeMillis() - lastChecked >= LAUNCH_CHECK_THROTTLE_MS) {
-            scope.launch { checkAndStage(manual = false) }
+            runCatching {
+                val request = OneTimeWorkRequestBuilder<AppUpdateWorker>()
+                    .setConstraints(
+                        Constraints.Builder()
+                            .setRequiredNetworkType(NetworkType.CONNECTED)
+                            .build(),
+                    )
+                    .build()
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    IMMEDIATE_CHECK_WORK_NAME,
+                    ExistingWorkPolicy.KEEP,
+                    request,
+                )
+            }
         }
     }
 
@@ -212,6 +238,7 @@ class AppUpdateManager @Inject constructor(
         runCatching {
             val request = OneTimeWorkRequestBuilder<AppUpdateCommitWorker>()
                 .setInitialDelay(remainingDelayMs, TimeUnit.MILLISECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 60, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 AppUpdateCommitWorker.WORK_NAME,
@@ -349,25 +376,25 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
-    suspend fun tryCommitIfIdle(forceImmediate: Boolean = false) = mutex.withLock {
+    suspend fun tryCommitIfIdle(forceImmediate: Boolean = false): CommitOutcome = mutex.withLock {
         withContext(Dispatchers.IO) {
             tryCommitIfIdleLocked(forceImmediate)
         }
     }
 
-    private suspend fun tryCommitIfIdleLocked(forceImmediate: Boolean) {
-        if (_state.value.status is AppUpdateStatus.Installing) return
+    private suspend fun tryCommitIfIdleLocked(forceImmediate: Boolean): CommitOutcome {
+        if (_state.value.status is AppUpdateStatus.Installing) return CommitOutcome.COMMITTED_OR_NO_WORK
         val sessionId = prefs.getInt(KEY_STAGED_SESSION_ID, -1)
         val versionCode = prefs.getLong(KEY_STAGED_VERSION_CODE, -1L)
         val versionName = prefs.getString(KEY_STAGED_VERSION_NAME, null)
-        if (sessionId < 0 || versionName.isNullOrBlank()) return
+        if (sessionId < 0 || versionName.isNullOrBlank()) return CommitOutcome.COMMITTED_OR_NO_WORK
 
         if (versionCode <= currentVersionCode() || !hasActiveSession(sessionId)) {
             clearStagedState(abandonSession = false)
             cleanupUpdateCacheFiles(context)
             ProgressNotifications.cancelAppUpdate(context)
             _state.update { it.copy(status = AppUpdateStatus.UpToDate) }
-            return
+            return CommitOutcome.COMMITTED_OR_NO_WORK
         }
 
         val allowed = canRequestPackageInstalls()
@@ -376,10 +403,15 @@ class AppUpdateManager @Inject constructor(
             Log.i(TAG, "Staged update $versionName waiting for unknown-app install permission")
             ProgressNotifications.notifyAppUpdatePermissionNeeded(context, versionName)
             _state.update { it.copy(status = AppUpdateStatus.ReadyToInstall(versionName)) }
-            return
+            return CommitOutcome.COMMITTED_OR_NO_WORK
         }
 
         if (!forceImmediate) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !ownsInstall()) {
+                Log.i(TAG, "Skipping background commit for $versionName; silent update unavailable (manual install required)")
+                _state.update { it.copy(status = AppUpdateStatus.ReadyToInstall(versionName)) }
+                return CommitOutcome.COMMITTED_OR_NO_WORK
+            }
             val nowElapsed = SystemClock.elapsedRealtime()
             val bgDuration = if (!imageImportTracker.appInForeground) {
                 if (!wasEverForegrounded) {
@@ -411,7 +443,7 @@ class AppUpdateManager @Inject constructor(
             )
             if (!canCommitSilently(snapshot)) {
                 Log.d(TAG, "Deferring update $versionName commit; app not idle: $snapshot")
-                return
+                return CommitOutcome.DEFERRED_BUSY
             }
         }
 
@@ -422,6 +454,11 @@ class AppUpdateManager @Inject constructor(
         }
         _state.update { it.copy(status = AppUpdateStatus.Installing(versionName)) }
         commitSession(sessionId, versionName)
+        return CommitOutcome.COMMITTED_OR_NO_WORK
+    }
+
+    fun onPendingUserAction(versionName: String) {
+        _state.update { it.copy(status = AppUpdateStatus.ReadyToInstall(versionName)) }
     }
 
     private fun commitSession(sessionId: Int, versionName: String) {
@@ -643,6 +680,15 @@ class AppUpdateManager @Inject constructor(
         } else {
             true
         }
+
+    private fun ownsInstall(): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName == context.packageName
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getInstallerPackageName(context.packageName) == context.packageName
+        }
+    }.getOrDefault(false)
 
     private fun currentVersionCode(): Long =
         PackageInfoCompat.getLongVersionCode(context.packageManager.getPackageInfo(context.packageName, 0))

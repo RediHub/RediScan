@@ -18,7 +18,10 @@ import com.redisense.rediscan.core.sync.action
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,6 +61,7 @@ class SyncRunner @Inject constructor(
 ) {
     private val mutex = Mutex()
     private val dirty = AtomicBoolean(false)
+    private val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var layoutVerifiedProvider: SyncProvider? = null
@@ -98,6 +102,15 @@ class SyncRunner @Inject constructor(
             // Best-effort remote deletion — still clear the local row so UI updates immediately.
         }
         opLogPort.deleteDeviceInfo(deviceId)
+    }
+
+    /**
+     * Runs a manual sync on an application-scoped coroutine so swiping the app away from Recents
+     * cannot cancel an in-flight manual sync via `viewModelScope` destruction, while callers that
+     * remain alive still receive completion and errors.
+     */
+    suspend fun runManualSync() {
+        runnerScope.async { runOnce(isManual = true) }.await()
     }
 
     suspend fun runOnce(isManual: Boolean = false) = mutex.withLock {

@@ -209,7 +209,7 @@ class RediScanApp : Application(), Configuration.Provider {
                         val recentlyFinished = syncRunner.lastSyncFinishedAtElapsedMs > 0L &&
                             (SystemClock.elapsedRealtime() - syncRunner.lastSyncFinishedAtElapsedMs) < 30_000L
                         if (!syncRunner.isRunning && !recentlyFinished) {
-                            runCatching { syncRunner.runOnce(isManual = false) }
+                            syncTrigger.requestExpedited()
                         }
                     }
                 }

@@ -34,11 +34,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 data class DocumentPageUiRow(
@@ -91,8 +93,16 @@ class DocumentDetailViewModel @Inject constructor(
 
     val newPageIds: StateFlow<Set<String>> = newPageBadgeTracker.newPageIds
 
+    private val seenPageIds = ConcurrentHashMap.newKeySet<String>()
+
     fun markPageViewed(pageId: String) {
         newPageBadgeTracker.clear(pageId)
+    }
+
+    override fun onCleared() {
+        newPageBadgeTracker.clearPages(seenPageIds.toSet())
+        newPageBadgeTracker.clearDocument(documentId)
+        super.onCleared()
     }
 
     init {
@@ -119,6 +129,7 @@ class DocumentDetailViewModel @Inject constructor(
     }
 
     private val rawPages: StateFlow<List<PageEntity>> = repository.observeDocumentPages(documentId)
+        .onEach { list -> list.forEach { seenPageIds += it.id } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     // Each row's thumbnailUri needs a SAF DocumentFile lookup (a slow content-provider IPC
