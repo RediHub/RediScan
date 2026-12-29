@@ -959,6 +959,7 @@ class ScanLibraryRepository @Inject constructor(
         check(md5Hex8(bytes).equals(hash, ignoreCase = true)) { "Downloaded OCR sidecar hash mismatch for ${page.id}" }
         atomicWriter.writePageAtomicallyUnder(ocrDir, buildOcrSidecarFileName(hash), "application/json", bytes)
         pageFtsDao.upsert(page.id, page.docId, sidecarTextFromBytes(bytes))
+        pageDao.markOcrSidecarUploaded(page.id, hash)
     }
 
     /** Writes a peer's full-res blob fetched on demand after verifying format and content hash. */
@@ -1468,6 +1469,7 @@ class ScanLibraryRepository @Inject constructor(
         check(md5Hex8(bytes).equals(signature.blobHash, ignoreCase = true)) { "Downloaded signature hash mismatch for ${signature.id}" }
         val signaturesDir = scandocPaths.getOrCreateSignaturesDir(rootUri())
         atomicWriter.writePageAtomicallyUnder(signaturesDir, buildSignatureFileName(signature.id, signature.blobHash), "image/png", bytes)
+        signatureDao.markBlobUploaded(signature.id, signature.blobHash)
     }
 
     suspend fun addPlacement(pageId: String, signatureId: String, centerXNorm: Float, centerYNorm: Float, scale: Float, rotationDegrees: Float): SignaturePlacementEntity {

@@ -144,7 +144,7 @@ class RoomBlobPort @Inject constructor(
     override suspend fun recordFetchedSignatureBlob(signatureId: String, bytes: ByteArray) {
         val signature = signatureDao.getById(signatureId) ?: return
         repository.writeFetchedSignatureBytes(signature, bytes)
-        signatureDao.upsert(signature) // force Flow invalidation, same reasoning as recordFetchedThumb
+        signatureDao.upsert(signature.copy(blobUploaded = true)) // force Flow invalidation without clearing blobUploaded
     }
 
     override suspend fun loadPendingRemoteDeletes(): List<PendingRemoteDelete> =
