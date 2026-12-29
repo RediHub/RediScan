@@ -99,6 +99,50 @@ class MlKitTextRecognizer @Inject constructor(
 
 private fun OcrBlock.hasDevanagari(): Boolean = text.any { it in '\u0900'..'\u097F' }
 
+private val MULTI_DIGIT_RUN_REGEX = Regex("\\d{2,}")
+
+private fun normalizeDevanagariDigits(text: String): String {
+    var changed = false
+    for (ch in text) {
+        if (ch in '\u0966'..'\u096F') {
+            changed = true
+            break
+        }
+    }
+    if (!changed) return text
+    val sb = StringBuilder(text.length)
+    for (ch in text) {
+        sb.append(if (ch in '\u0966'..'\u096F') ('0' + (ch - '\u0966')) else ch)
+    }
+    return sb.toString()
+}
+
+private fun mergeMissingLatinDigits(devBlock: OcrBlock, overlappingLatin: List<OcrBlock>): OcrBlock {
+    val devDigitsNormalized = normalizeDevanagariDigits(devBlock.text)
+    val missingDigits = LinkedHashSet<String>()
+    val extraWords = mutableListOf<OcrWord>()
+    for (lat in overlappingLatin) {
+        for (match in MULTI_DIGIT_RUN_REGEX.findAll(lat.text)) {
+            val digits = match.value
+            if (!devDigitsNormalized.contains(digits)) {
+                missingDigits += digits
+            }
+        }
+        for (word in lat.words) {
+            val hasMissingDigit = MULTI_DIGIT_RUN_REGEX.findAll(word.text)
+                .any { !devDigitsNormalized.contains(it.value) }
+            if (hasMissingDigit) {
+                extraWords += word
+            }
+        }
+    }
+    if (missingDigits.isEmpty()) return devBlock
+    return devBlock.copy(
+        text = "${devBlock.text} ${missingDigits.joinToString(" ")}".trim(),
+        words = if (extraWords.isEmpty()) devBlock.words else devBlock.words + extraWords,
+    )
+}
+
 private fun normalizeOcrBlockText(text: String): String =
     text.trim().replace(Regex("\\s+"), " ").lowercase()
 
@@ -147,8 +191,9 @@ internal fun mergeOcrBlocks(
         }
         if (overlappingLatinIndices.isNotEmpty()) {
             if (devBlock.hasDevanagari()) {
+                val overlappingLatin = overlappingLatinIndices.map { latinBlocks[it] }
                 for (idx in overlappingLatinIndices) suppressedLatin[idx] = true
-                keptDevanagari.add(devBlock)
+                keptDevanagari.add(mergeMissingLatinDigits(devBlock, overlappingLatin))
             }
         } else {
             val devNorm = normalizeOcrBlockText(devBlock.text)

@@ -981,7 +981,7 @@ class ScanLibraryRepository @Inject constructor(
         val hash = page.ocrHash ?: return
         check(md5Hex8(bytes).equals(hash, ignoreCase = true)) { "Downloaded OCR sidecar hash mismatch for ${page.id}" }
         atomicWriter.writePageAtomicallyUnder(ocrDir, buildOcrSidecarFileName(hash), "application/json", bytes)
-        pageFtsDao.upsert(page.id, page.docId, sidecarTextFromBytes(bytes))
+        pageFtsDao.upsert(page.id, page.docId, normalizeDevanagariDigits(sidecarTextFromBytes(bytes)))
         pageDao.markOcrSidecarUploaded(page.id, hash)
     }
 
@@ -1041,7 +1041,7 @@ class ScanLibraryRepository @Inject constructor(
             genesisOpIfNeeded(EntityType.page, pageId),
             Op.Upsert(EntityType.page, pageId, hlc.toString(), deviceId, mapOf("ocrHash" to JsonPrimitive(ocrHash8))),
         ))
-        pageFtsDao.upsert(pageId, page.docId, result.text)
+        pageFtsDao.upsert(pageId, page.docId, normalizeDevanagariDigits(result.text))
         // Same orphan as commitPage's blob cleanup, for the sidecar this re-OCR just superseded.
         // ocrHash isn't pageId-scoped in its filename (unlike blob/thumb) — two pages with
         // byte-identical sidecars (e.g. both blank) legitimately share one file, hence the
@@ -1196,7 +1196,8 @@ class ScanLibraryRepository @Inject constructor(
     suspend fun pagesMissingFtsIndex(): List<PageEntity> = pageFtsDao.pagesMissingFtsIndex()
 
     /** Indexes already-fetched sidecar [bytes] for [page] — the local-file half of [BlobFetcher.reindexMissingOcrText]. */
-    suspend fun indexOcrText(page: PageEntity, bytes: ByteArray) = pageFtsDao.upsert(page.id, page.docId, sidecarTextFromBytes(bytes))
+    suspend fun indexOcrText(page: PageEntity, bytes: ByteArray) =
+        pageFtsDao.upsert(page.id, page.docId, normalizeDevanagariDigits(sidecarTextFromBytes(bytes)))
 
     /**
      * SPEC.md §9: "N pages still being processed" — same predicate as the backfill query. A live
@@ -1336,7 +1337,7 @@ class ScanLibraryRepository @Inject constructor(
         pageDao.setConflictAcknowledged(copyId, acknowledged)
 
     private fun buildFtsMatchQuery(query: String): String =
-        query.take(MAX_SEARCH_QUERY_CHARS)
+        normalizeDevanagariDigits(query).take(MAX_SEARCH_QUERY_CHARS)
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
             .take(MAX_SEARCH_QUERY_TOKENS)
@@ -1654,8 +1655,24 @@ class ScanLibraryRepository @Inject constructor(
 private val SEARCH_DIACRITICS_REGEX = Regex("\\p{Mn}+")
 private val SEARCH_WORD_REGEX = Regex("\\S+")
 
+internal fun normalizeDevanagariDigits(s: String): String {
+    var changed = false
+    for (ch in s) {
+        if (ch in '\u0966'..'\u096F') {
+            changed = true
+            break
+        }
+    }
+    if (!changed) return s
+    val sb = StringBuilder(s.length)
+    for (ch in s) {
+        sb.append(if (ch in '\u0966'..'\u096F') ('0' + (ch - '\u0966')) else ch)
+    }
+    return sb.toString()
+}
+
 private fun normalizeSearchToken(s: String): String =
-    Normalizer.normalize(s, Normalizer.Form.NFD)
+    Normalizer.normalize(normalizeDevanagariDigits(s), Normalizer.Form.NFD)
         .replace(SEARCH_DIACRITICS_REGEX, "")
         .lowercase(Locale.ROOT)
 

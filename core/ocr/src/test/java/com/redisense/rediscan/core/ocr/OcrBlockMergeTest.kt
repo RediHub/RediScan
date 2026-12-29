@@ -65,4 +65,32 @@ class OcrBlockMergeTest {
         val merged = mergeOcrBlocks(latin, devanagari)
         assertEquals(listOf("TOTAL 120.00"), merged.map { it.text })
     }
+
+    @Test
+    fun preservesMissingLatinDigitsOnMixedDevanagariLine() {
+        val digitWord = OcrWord("2221/C", listOf(180, 20, 120, 36))
+        val latin = listOf(
+            OcrBlock("Patrank 2221/C", listOf(40, 20, 320, 40), 1f, words = listOf(digitWord)),
+        )
+        val devanagari = listOf(
+            OcrBlock("पत्रांक— निर्माण", listOf(42, 21, 318, 38), 1f),
+        )
+
+        val merged = mergeOcrBlocks(latin, devanagari)
+        assertEquals(listOf("पत्रांक— निर्माण 2221"), merged.map { it.text })
+        assertEquals(listOf(digitWord), merged.single().words)
+    }
+
+    @Test
+    fun doesNotDuplicateDigitsAlreadyPresentAsDevanagariNumerals() {
+        val latin = listOf(
+            OcrBlock("2221", listOf(40, 20, 200, 40), 1f),
+        )
+        val devanagari = listOf(
+            OcrBlock("पत्रांक २२२१", listOf(40, 20, 200, 40), 1f),
+        )
+
+        val merged = mergeOcrBlocks(latin, devanagari)
+        assertEquals(listOf("पत्रांक २२२१"), merged.map { it.text })
+    }
 }
