@@ -176,14 +176,24 @@ private fun LazyGridState.hitTestDirectItemIndex(pointerOffset: Offset, orderedI
 private data class ActiveDirectReorder(
     val pageId: String,
     val pointerOffset: Offset,
+    val grabOffset: Offset,
 )
+
+internal fun LazyGridState.itemVisualTopLeft(key: String): Offset? {
+    val info = layoutInfo
+    val item = info.visibleItemsInfo.firstOrNull { it.key == key } ?: return null
+    return Offset(
+        x = item.offset.x.toFloat(),
+        y = (item.offset.y - info.viewportStartOffset).toFloat(),
+    )
+}
 
 /**
  * Unified long-press gesture for the document page grid (outside dedicated reorder mode):
  * - Holding a page selects/toggles it immediately and consumes the release in
  *   [PointerEventPass.Initial] so child clickables never fire on lift.
  * - Dragging past a generous slop (from normal view on a multi-page doc) transitions smoothly
- *   into dragging that page to reorder, with edge auto-scroll.
+ *   into dragging that page to reorder, with edge auto-scroll and exact pointer-to-slot tracking.
  * - Releasing without ever crossing into another slot snaps back and keeps the page selected.
  */
 @Composable
@@ -192,8 +202,8 @@ internal fun Modifier.longPressSelectOrReorder(
     orderedIds: () -> List<String>,
     currentSelection: () -> Set<String>,
     onSelectionChange: (Set<String>) -> Unit,
-    onReorderStart: (pageId: String) -> Unit,
-    onReorderDrag: (pageId: String, delta: Offset) -> Boolean,
+    onReorderStart: (pageId: String, pointerOffset: Offset, grabOffset: Offset) -> Unit,
+    onReorderMove: (pageId: String, pointerOffset: Offset, targetIndex: Int?) -> Boolean,
     onReorderEnd: (pageId: String, initialIndex: Int, everMovedSlot: Boolean, wasInSelectionMode: Boolean) -> Unit,
     enabled: Boolean = true,
 ): Modifier = composed {
@@ -207,7 +217,7 @@ internal fun Modifier.longPressSelectOrReorder(
     val latestSelection by rememberUpdatedState(currentSelection)
     val latestOnSelectionChange by rememberUpdatedState(onSelectionChange)
     val latestOnReorderStart by rememberUpdatedState(onReorderStart)
-    val latestOnReorderDrag by rememberUpdatedState(onReorderDrag)
+    val latestOnReorderMove by rememberUpdatedState(onReorderMove)
     val latestOnReorderEnd by rememberUpdatedState(onReorderEnd)
     var activeReorder by remember { mutableStateOf<ActiveDirectReorder?>(null) }
     var everMovedSlotRef by remember { mutableStateOf(false) }
@@ -225,7 +235,8 @@ internal fun Modifier.longPressSelectOrReorder(
                 if (velocity != 0f && dtSec > 0f) {
                     val scrolled = gridState.dispatchRawDelta(velocity * dtSec)
                     if (scrolled != 0f) {
-                        if (latestOnReorderDrag(state.pageId, Offset(0f, scrolled))) {
+                        val target = gridState.hitTestItemIndex(state.pointerOffset, latestOrderedIds())
+                        if (latestOnReorderMove(state.pageId, state.pointerOffset, target)) {
                             everMovedSlotRef = true
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
@@ -241,6 +252,7 @@ internal fun Modifier.longPressSelectOrReorder(
         var wasInSelectionMode = false
         var reorderEngaged = false
         var accumulatedDrag = Offset.Zero
+        var grabOffset = Offset.Zero
 
         detectDragSelectAfterLongPress(
             onDragStart = { startOffset ->
@@ -258,6 +270,7 @@ internal fun Modifier.longPressSelectOrReorder(
                 reorderEngaged = false
                 everMovedSlotRef = false
                 accumulatedDrag = Offset.Zero
+                grabOffset = gridState.itemVisualTopLeft(pageId)?.let { startOffset - it } ?: Offset.Zero
                 true
             },
             onDrag = { change ->
@@ -274,15 +287,25 @@ internal fun Modifier.longPressSelectOrReorder(
                     ) {
                         reorderEngaged = true
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        latestOnReorderStart(pageId)
-                        activeReorder = ActiveDirectReorder(pageId = pageId, pointerOffset = change.position)
-                        if (latestOnReorderDrag(pageId, accumulatedDrag)) {
+                        latestOnReorderStart(pageId, change.position, grabOffset)
+                        activeReorder = ActiveDirectReorder(
+                            pageId = pageId,
+                            pointerOffset = change.position,
+                            grabOffset = grabOffset,
+                        )
+                        val target = gridState.hitTestDirectItemIndex(change.position, latestOrderedIds())
+                        if (latestOnReorderMove(pageId, change.position, target)) {
                             everMovedSlotRef = true
                         }
                     }
                 } else {
-                    activeReorder = ActiveDirectReorder(pageId = pageId, pointerOffset = change.position)
-                    if (latestOnReorderDrag(pageId, delta)) {
+                    activeReorder = ActiveDirectReorder(
+                        pageId = pageId,
+                        pointerOffset = change.position,
+                        grabOffset = grabOffset,
+                    )
+                    val target = gridState.hitTestDirectItemIndex(change.position, latestOrderedIds())
+                    if (latestOnReorderMove(pageId, change.position, target)) {
                         everMovedSlotRef = true
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }
@@ -299,6 +322,7 @@ internal fun Modifier.longPressSelectOrReorder(
                 reorderEngaged = false
                 everMovedSlotRef = false
                 accumulatedDrag = Offset.Zero
+                grabOffset = Offset.Zero
                 activeReorder = null
                 if (pageId != null && engaged) {
                     latestOnReorderEnd(pageId, startIdx, moved, wasSelMode)

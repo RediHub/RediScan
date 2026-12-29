@@ -128,21 +128,21 @@ class DocumentDetailViewModel @Inject constructor(
         _selectionModeForced.value = true
     }
 
-    private val rawPages: StateFlow<List<PageEntity>> = repository.observeDocumentPages(documentId)
+    private val rawPages: StateFlow<List<PageEntity>?> = repository.observeDocumentPages(documentId)
         .onEach { list -> list.forEach { seenPageIds += it.id } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    // Each row's thumbnailUri needs a SAF DocumentFile lookup (a slow content-provider IPC
-    // round-trip per call) — resolving 50+ pages one at a time serialized the whole list behind
-    // the sum of every lookup (~1-2s of blank grid). coroutineScope+async runs them concurrently,
-    // so the list emits after the SLOWEST single lookup, not the sum of all of them.
-    val pages: StateFlow<List<DocumentPageUiRow>> = rawPages
-        .map { pages -> coroutineScope { pages.map { async { toUiRow(it) } }.awaitAll() } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    // Null while the initial Room query is still in flight so the UI never flashes
+    // "No pages yet" before a large document loads. Bulk-resolves thumbnail URIs via a
+    // single directory listing instead of N per-page stat() calls.
+    val pages: StateFlow<List<DocumentPageUiRow>?> = rawPages
+        .map { list -> list?.let { buildUiRows(it) } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** "24 pages · 18.4 MB" header subtitle — both values already on PageEntity, no extra I/O. */
     val headerStats: StateFlow<String> = rawPages
         .map { pages ->
+            if (pages == null) return@map ""
             val pageWord = if (pages.size == 1) "page" else "pages"
             "${pages.size} $pageWord · ${formatSize(pages.sumOf { it.sizeBytes })}"
         }
@@ -154,7 +154,8 @@ class DocumentDetailViewModel @Inject constructor(
     // rawPages the instant it's soft-deleted — this alone would jump-cut a just-resolved
     // card away with no confirmation text. _resolvedConflicts caches each card's last-known
     // state (thumbnails etc.) so undoResolution can still render it after that.
-    private val liveConflictCards: Flow<List<ConflictCardUiState>> = rawPages.map { list ->
+    private val liveConflictCards: Flow<List<ConflictCardUiState>> = rawPages.map { rawList ->
+        val list = rawList ?: return@map emptyList()
         val byId = list.associateBy { it.id }
         list.mapIndexedNotNull { index, page ->
             val winner = page.conflictOf?.let { byId[it] } ?: return@mapIndexedNotNull null
@@ -228,15 +229,20 @@ class DocumentDetailViewModel @Inject constructor(
         }
     }
 
-    private suspend fun toUiRow(page: PageEntity) = DocumentPageUiRow(
-        id = page.id,
-        rank = page.rank,
-        thumbnailUri = repository.resolveThumbUri(page),
-        width = page.width,
-        height = page.height,
-        sizeBytes = page.sizeBytes,
-        addedAtMillis = (page.hlcDocId ?: page.hlcBlobHash)?.let { Hlc.parse(it)?.millis },
-    )
+    private suspend fun buildUiRows(pages: List<PageEntity>): List<DocumentPageUiRow> {
+        val thumbUris = repository.resolveThumbUris(pages)
+        return pages.map { page ->
+            DocumentPageUiRow(
+                id = page.id,
+                rank = page.rank,
+                thumbnailUri = thumbUris[page.id],
+                width = page.width,
+                height = page.height,
+                sizeBytes = page.sizeBytes,
+                addedAtMillis = (page.hlcDocId ?: page.hlcBlobHash)?.let { Hlc.parse(it)?.millis },
+            )
+        }
+    }
 
     fun toggleSelected(id: String) {
         _selectedIds.update { current -> if (id in current) current - id else current + id }

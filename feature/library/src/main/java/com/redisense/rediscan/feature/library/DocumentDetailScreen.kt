@@ -188,7 +188,9 @@ fun DocumentDetailScreen(
     modifier: Modifier = Modifier,
     viewModel: DocumentDetailViewModel = hiltViewModel(),
 ) {
-    val pages by viewModel.pages.collectAsStateWithLifecycle()
+    val pagesState by viewModel.pages.collectAsStateWithLifecycle()
+    val pages = pagesState.orEmpty()
+    val isLoadingPages = pagesState == null
     val document by viewModel.document.collectAsStateWithLifecycle()
     val documentName by viewModel.documentName.collectAsStateWithLifecycle()
     val headerStats by viewModel.headerStats.collectAsStateWithLifecycle()
@@ -219,6 +221,8 @@ fun DocumentDetailScreen(
     BackHandler(enabled = reorderMode) { reorderMode = false }
     var draggedId by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var directDragPointer by remember { mutableStateOf<Offset?>(null) }
+    var directDragGrabOffset by remember { mutableStateOf(Offset.Zero) }
     var orderedPages by remember { mutableStateOf(pages) }
     // rememberSaveable, not remember — this screen gets disposed while the Signature routes are
     // on top of it (they're separate nav destinations), so plain remember would reset to null on
@@ -471,7 +475,9 @@ fun DocumentDetailScreen(
                 )
             }
 
-        if (pages.isEmpty()) {
+        if (isLoadingPages) {
+            Box(modifier = Modifier.fillMaxSize().weight(1f))
+        } else if (pages.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().weight(1f), contentAlignment = Alignment.Center) {
                 Text(
                     "No pages yet",
@@ -482,6 +488,19 @@ fun DocumentDetailScreen(
         } else {
             val currentColumns by rememberUpdatedState(gridColumns)
             val gridState = rememberLazyGridState()
+            var lastAutoScrolledNewTailId by rememberSaveable(viewModel.documentId) { mutableStateOf<String?>(null) }
+            var previousPageCount by rememberSaveable(viewModel.documentId) { mutableIntStateOf(0) }
+            LaunchedEffect(pages, newPageIds, initialOpenPageId) {
+                if (initialOpenPageId != null || draggedId != null || pages.isEmpty()) return@LaunchedEffect
+                val tail = pages.last()
+                val grewWhileOpen = previousPageCount > 0 && pages.size > previousPageCount
+                val addedToExisting = pages.any { it.id !in newPageIds }
+                previousPageCount = pages.size
+                if (tail.id in newPageIds && (addedToExisting || grewWhileOpen) && tail.id != lastAutoScrolledNewTailId) {
+                    lastAutoScrolledNewTailId = tail.id
+                    gridState.animateScrollToItem(pages.lastIndex)
+                }
+            }
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(gridColumns),
@@ -493,22 +512,25 @@ fun DocumentDetailScreen(
                         orderedIds = { orderedPages.map { it.id } },
                         currentSelection = { selectedIds },
                         onSelectionChange = viewModel::setSelectedIds,
-                        onReorderStart = { pageId ->
+                        onReorderStart = { pageId, pointerOffset, grabOffset ->
                             draggedId = pageId
                             dragOffset = Offset.Zero
+                            directDragPointer = pointerOffset
+                            directDragGrabOffset = grabOffset
                         },
-                        onReorderDrag = { pageId, delta ->
+                        onReorderMove = { pageId, pointerOffset, targetIndex ->
+                            directDragPointer = pointerOffset
                             val currentIndex = orderedPages.indexOfFirst { it.id == pageId }
-                            if (currentIndex < 0) {
+                            if (currentIndex < 0 || targetIndex == null || targetIndex == currentIndex) {
                                 false
                             } else {
-                                val drag = pageReorderDrag(currentIndex, orderedPages.size, gridColumns, reorderCellSize, dragOffset + delta)
-                                val changed = drag.index != currentIndex
-                                if (changed) {
-                                    orderedPages = orderedPages.movePageToIndex(currentIndex, drag.index)
+                                val firstIdx = gridState.firstVisibleItemIndex
+                                val firstOff = gridState.firstVisibleItemScrollOffset
+                                orderedPages = orderedPages.movePageToIndex(currentIndex, targetIndex)
+                                if (currentIndex == firstIdx || targetIndex == firstIdx) {
+                                    gridState.requestScrollToItem(firstIdx, firstOff)
                                 }
-                                dragOffset = drag.offset
-                                changed
+                                true
                             }
                         },
                         onReorderEnd = { pageId, initialIndex, everMovedSlot, wasInSelectionMode ->
@@ -527,6 +549,8 @@ fun DocumentDetailScreen(
                             }
                             draggedId = null
                             dragOffset = Offset.Zero
+                            directDragPointer = null
+                            directDragGrabOffset = Offset.Zero
                         },
                         enabled = !reorderMode,
                     )
@@ -575,7 +599,23 @@ fun DocumentDetailScreen(
                         selectionMode = selectionMode,
                         reorderMode = reorderMode,
                         isDragging = isDragging,
-                        dragOffset = if (isDragging) dragOffset else Offset.Zero,
+                        dragOffsetProvider = {
+                            if (!isDragging) {
+                                Offset.Zero
+                            } else {
+                                val pointer = directDragPointer
+                                if (pointer != null) {
+                                    val slotTopLeft = gridState.itemVisualTopLeft(page.id)
+                                    if (slotTopLeft != null) {
+                                        pointer - directDragGrabOffset - slotTopLeft
+                                    } else {
+                                        Offset.Zero
+                                    }
+                                } else {
+                                    dragOffset
+                                }
+                            }
+                        },
                         onCellSizeChanged = { reorderCellSize = it },
                         onBoundsChanged = { pageCardBounds[page.id] = it },
                         onClick = {
@@ -599,7 +639,14 @@ fun DocumentDetailScreen(
                         onDrag = { delta ->
                             val currentIndex = orderedPages.indexOfFirst { it.id == page.id }
                             val drag = pageReorderDrag(currentIndex, orderedPages.size, gridColumns, reorderCellSize, dragOffset + delta)
-                            orderedPages = orderedPages.movePageToIndex(currentIndex, drag.index)
+                            if (drag.index != currentIndex) {
+                                val firstIdx = gridState.firstVisibleItemIndex
+                                val firstOff = gridState.firstVisibleItemScrollOffset
+                                orderedPages = orderedPages.movePageToIndex(currentIndex, drag.index)
+                                if (currentIndex == firstIdx || drag.index == firstIdx) {
+                                    gridState.requestScrollToItem(firstIdx, firstOff)
+                                }
+                            }
                             dragOffset = drag.offset
                         },
                     )
@@ -1273,7 +1320,7 @@ private fun PageCell(
     selectionMode: Boolean,
     reorderMode: Boolean,
     isDragging: Boolean,
-    dragOffset: Offset,
+    dragOffsetProvider: () -> Offset,
     onCellSizeChanged: (IntSize) -> Unit,
     onBoundsChanged: (Rect) -> Unit,
     onClick: () -> Unit,
@@ -1329,8 +1376,9 @@ private fun PageCell(
             .onGloballyPositioned { onBoundsChanged(it.boundsInRoot()) }
             .aspectRatio(0.72f)
             .graphicsLayer {
-                translationX = dragOffset.x
-                translationY = dragOffset.y
+                val offset = dragOffsetProvider()
+                translationX = offset.x
+                translationY = offset.y
                 scaleX = selectionScale
                 scaleY = selectionScale
             }

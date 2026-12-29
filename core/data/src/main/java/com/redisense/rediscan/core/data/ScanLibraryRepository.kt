@@ -578,6 +578,29 @@ class ScanLibraryRepository @Inject constructor(
         if (file.exists()) Uri.fromFile(file) else null
     }
 
+    /**
+     * Bulk thumbnail URI resolution for a document's page list: lists `.scandoc/thumbs/` once
+     * instead of doing N individual coroutine hops + `File.exists()` syscalls.
+     */
+    suspend fun resolveThumbUris(pages: List<PageEntity>): Map<String, Uri> = withContext(Dispatchers.IO) {
+        if (pages.isEmpty()) return@withContext emptyMap()
+        val root = safRootRepository.readyRootUri() ?: return@withContext emptyMap()
+        val thumbsDirPath = requireNotNull(scandocPaths.getOrCreateThumbsDir(root).path)
+        val thumbsDirFile = File(thumbsDirPath)
+        val existingNames = thumbsDirFile.list().orEmpty().toHashSet()
+        if (existingNames.isEmpty()) return@withContext emptyMap()
+        buildMap(pages.size) {
+            for (page in pages) {
+                val lookup = page.fileLookupEntity()
+                if (lookup.blobHash.isBlank()) continue
+                val fileName = buildThumbFileName(lookup.id, lookup.blobHash)
+                if (fileName in existingNames) {
+                    put(page.id, Uri.fromFile(File(thumbsDirFile, fileName)))
+                }
+            }
+        }
+    }
+
     /** Resolves an already-committed page's full-res file for a full-screen preview — null if the SAF root isn't configured or the file can't be found. */
     suspend fun resolvePageUri(page: PageEntity): Uri? {
         val page = page.fileLookupEntity()
