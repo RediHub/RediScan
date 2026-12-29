@@ -10,6 +10,9 @@ interface PendingRemoteDeleteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: PendingRemoteDeleteEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<PendingRemoteDeleteEntity>)
+
     @Query("SELECT * FROM PendingRemoteDelete ORDER BY createdAt ASC")
     suspend fun getAll(): List<PendingRemoteDeleteEntity>
 

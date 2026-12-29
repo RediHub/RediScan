@@ -488,8 +488,8 @@ object SyncEngine {
     }
 
     private const val TAG = "SyncEngine"
-    private const val CONCURRENCY = 4
-    private const val SMALL_FILE_CONCURRENCY = 8
+    private const val CONCURRENCY = 8
+    private const val SMALL_FILE_CONCURRENCY = 12
     private const val DEVICE_REGISTRY_TTL_MILLIS = 15L * 60 * 1000
     internal const val STALE_DEVICE_TTL_MILLIS = 7L * 24 * 60 * 60 * 1000L
     private const val SERVER_TIME_TTL_MILLIS = 30L * 60 * 1000
@@ -891,15 +891,52 @@ object SyncEngine {
      */
     private suspend fun pushRemoteTrash(provider: SyncProvider, blobPort: BlobPort, tracker: SyncProgressTracker) {
         val pending = blobPort.loadPendingRemoteTrash()
-        tracker.addToTotal(pending.size)
+        if (pending.isEmpty()) return
+        // Partition out any child path whose ancestor is also queued so parent/child trash/untrash
+        // operations never race concurrently on the remote provider.
+        val pendingPaths = pending.mapTo(HashSet(pending.size)) { it.path }
+        val topLevel = ArrayList<PendingRemoteTrash>(pending.size)
+        val nested = ArrayList<PendingRemoteTrash>()
         for (entry in pending) {
+            var hasAncestor = false
+            var slash = entry.path.lastIndexOf('/')
+            while (slash > 0) {
+                if (entry.path.substring(0, slash) in pendingPaths) {
+                    hasAncestor = true
+                    break
+                }
+                slash = entry.path.lastIndexOf('/', slash - 1)
+            }
+            if (hasAncestor) nested += entry else topLevel += entry
+        }
+        tracker.addToTotal(pending.size)
+        val sem = Semaphore(CONCURRENCY)
+        coroutineScope {
+            topLevel.map { entry ->
+                async {
+                    sem.withPermit {
+                        try {
+                            provider.trash(entry.path, entry.trashed)
+                            blobPort.clearRemoteTrash(entry.path, entry.createdAt)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // best-effort — see kdoc above. Left queued, retried next sync.
+                            logW("pushRemoteTrash: failed for ${entry.path} (trashed=${entry.trashed}): ${e.message}", e)
+                        } finally {
+                            tracker.tick()
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        for (entry in nested) {
             try {
                 provider.trash(entry.path, entry.trashed)
                 blobPort.clearRemoteTrash(entry.path, entry.createdAt)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // best-effort — see kdoc above. Left queued, retried next sync.
                 logW("pushRemoteTrash: failed for ${entry.path} (trashed=${entry.trashed}): ${e.message}", e)
             } finally {
                 tracker.tick()
@@ -916,19 +953,50 @@ object SyncEngine {
      */
     private suspend fun pushRemoteDeletes(provider: SyncProvider, blobPort: BlobPort, tracker: SyncProgressTracker) {
         val pending = blobPort.loadPendingRemoteDeletes()
-        tracker.addToTotal(pending.size)
+        if (pending.isEmpty()) return
+        val pendingPaths = pending.mapTo(HashSet(pending.size)) { it.path }
+        val coveredByAncestor = HashMap<String, MutableList<PendingRemoteDelete>>()
+        val topLevel = ArrayList<PendingRemoteDelete>(pending.size)
         for (entry in pending) {
-            try {
-                provider.delete(entry.path)
-                blobPort.clearRemoteDelete(entry.path, entry.createdAt)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // best-effort — see kdoc above. Left queued, retried next sync.
-                logW("pushRemoteDeletes: failed for ${entry.path}: ${e.message}", e)
-            } finally {
-                tracker.tick()
+            var ancestor: String? = null
+            var slash = entry.path.lastIndexOf('/')
+            while (slash > 0) {
+                val candidate = entry.path.substring(0, slash)
+                if (candidate in pendingPaths) {
+                    ancestor = candidate
+                    break
+                }
+                slash = entry.path.lastIndexOf('/', slash - 1)
             }
+            if (ancestor != null) {
+                coveredByAncestor.getOrPut(ancestor) { ArrayList() }.add(entry)
+            } else {
+                topLevel += entry
+            }
+        }
+        tracker.addToTotal(topLevel.size)
+        val sem = Semaphore(SMALL_FILE_CONCURRENCY)
+        coroutineScope {
+            topLevel.map { entry ->
+                async {
+                    sem.withPermit {
+                        try {
+                            provider.delete(entry.path)
+                            blobPort.clearRemoteDelete(entry.path, entry.createdAt)
+                            coveredByAncestor[entry.path]?.forEach { child ->
+                                blobPort.clearRemoteDelete(child.path, child.createdAt)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // best-effort — see kdoc above. Left queued, retried next sync.
+                            logW("pushRemoteDeletes: failed for ${entry.path}: ${e.message}", e)
+                        } finally {
+                            tracker.tick()
+                        }
+                    }
+                }
+            }.awaitAll()
         }
     }
 

@@ -791,6 +791,7 @@ class CaptureViewModel @Inject constructor(
                 val docId = currentDocumentId ?: withContext(Dispatchers.IO) {
                     scanLibraryRepository.createDocument(parentId = targetFolderId, name = defaultSessionName()).id
                 }.also { currentDocumentId = it }
+                pageQueue.registerPendingBatch(docId, pages.map { it.id })
                 for (page in pages) {
                     var deleteAfterHandoff: File? = null
                     if (page.cropMode == CropMode.MASK) {

@@ -650,9 +650,15 @@ private fun RediScanNavHost(
             val route = entry.toRoute<AppRoute.ImportDestination>()
             val importScope = rememberCoroutineScope()
             var resolvingImport by remember { mutableStateOf(false) }
+            val hasImageInputs by androidx.compose.runtime.produceState(initialValue = false, route.uris) {
+                value = withContext(Dispatchers.IO) {
+                    route.uris.any { !isPdfImportUri(applicationContext, it) }
+                }
+            }
             ImportDestinationScreen(
                 currentFolderId = route.currentFolderId,
                 busy = resolvingImport,
+                showCornerDetectionOption = hasImageInputs,
                 onProceed = { folderId, destDocId, skipCornerDetection ->
                     if (!resolvingImport) {
                         resolvingImport = true

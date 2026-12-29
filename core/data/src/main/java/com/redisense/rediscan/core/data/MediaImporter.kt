@@ -51,6 +51,10 @@ class MediaImporter @Inject constructor(
     fun effectiveEnhanceMode(uri: Uri, requestedMode: Int): Int =
         resolveImportedEnhanceMode(isPdf(uri), requestedMode)
 
+    /** Current committed page count in [docId] (used to compute race-free placeholder target totals). */
+    suspend fun pageCountInDocument(docId: String): Int =
+        repository.getPageCountAndSize(docId).first
+
     /** Creates a new Document for [uri] under [destFolderId] (name derived from the Uri), returning its id. */
     suspend fun createDestDocument(destFolderId: String?, uri: Uri): String =
         repository.createDocument(destFolderId, defaultName(uri)).id
@@ -72,11 +76,12 @@ class MediaImporter @Inject constructor(
         docId: String,
         startPageIndex: Int,
         enhanceMode: Int = EnhanceMode.ORIGINAL.nativeValue,
+        onStageProgress: (Float) -> Unit = {},
         onPageCommitted: suspend (pagesCommittedSoFar: Int) -> Unit,
     ) =
         withContext(Dispatchers.IO) {
-            if (isPdf(uri)) importPdfPagesFrom(uri, docId, startPageIndex, onPageCommitted)
-            else importImagePageInto(uri, docId, onPageCommitted, enhanceMode)
+            if (isPdf(uri)) importPdfPagesFrom(uri, docId, startPageIndex, onStageProgress, onPageCommitted)
+            else importImagePageInto(uri, docId, onStageProgress, onPageCommitted, enhanceMode)
         }
 
     private fun defaultName(uri: Uri): String =
@@ -92,15 +97,31 @@ class MediaImporter @Inject constructor(
             displayName(uri)?.endsWith(".pdf", ignoreCase = true) == true ||
             uri.path?.endsWith(".pdf", ignoreCase = true) == true
 
-    private suspend fun importPdfPagesFrom(uri: Uri, docId: String, startPageIndex: Int, onPageCommitted: suspend (Int) -> Unit) {
+    private suspend fun importPdfPagesFrom(
+        uri: Uri,
+        docId: String,
+        startPageIndex: Int,
+        onStageProgress: (Float) -> Unit,
+        onPageCommitted: suspend (Int) -> Unit,
+    ) {
         val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: error("Cannot open $uri")
         pfd.use {
+            val configuredDpi = importSettingsPrefs.getDpi()
             PdfRenderer(it).use { renderer ->
+                val pageSizesPt = List(renderer.pageCount) { idx ->
+                    renderer.openPage(idx).use { p -> p.width to p.height }
+                }
+                val nativePageDpis = PdfNativeDpiInspector.inspectNativePageDpis(it.fileDescriptor, pageSizesPt)
                 for (i in 0 until renderer.pageCount) {
                     if (i < startPageIndex) continue // already committed in a prior run — cheap skip, no render/decode
+                    onStageProgress(0.12f)
                     renderer.openPage(i).use { page ->
                         check(page.width > 0 && page.height > 0) { "Invalid PDF page dimensions: ${page.width}x${page.height}" }
-                        val requestedScale = importSettingsPrefs.getDpi() / 72f // PdfRenderer's native page size is 72dpi points
+                        val effectiveDpi = PdfNativeDpiInspector.resolveEffectiveDpi(
+                            configuredDpi = configuredDpi,
+                            nativeImageDpi = nativePageDpis[i],
+                        )
+                        val requestedScale = effectiveDpi / 72f // PdfRenderer's native page size is 72dpi points
                         val maxDimScale = MAX_IMAGE_LONG_EDGE.toFloat() / maxOf(page.width, page.height).toFloat()
                         val maxAreaScale = kotlin.math.sqrt(MAX_IMAGE_PIXELS.toDouble() / (page.width.toDouble() * page.height.toDouble())).toFloat()
                         val renderScale = minOf(requestedScale, maxDimScale, maxAreaScale).coerceAtLeast(0.01f)
@@ -109,7 +130,8 @@ class MediaImporter @Inject constructor(
                         val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                         bitmap.eraseColor(android.graphics.Color.WHITE) // PDF pages can be transparent — a scanned "page" should read as white paper, not black
                         page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        commitBitmapAsPage(docId, bitmap, EnhanceMode.ORIGINAL)
+                        onStageProgress(0.55f)
+                        commitBitmapAsPage(docId, bitmap, EnhanceMode.ORIGINAL, onStageProgress)
                     }
                     onPageCommitted(i + 1)
                 }
@@ -117,7 +139,14 @@ class MediaImporter @Inject constructor(
         }
     }
 
-    private suspend fun importImagePageInto(uri: Uri, docId: String, onPageCommitted: suspend (Int) -> Unit, enhanceMode: Int) {
+    private suspend fun importImagePageInto(
+        uri: Uri,
+        docId: String,
+        onStageProgress: (Float) -> Unit,
+        onPageCommitted: suspend (Int) -> Unit,
+        enhanceMode: Int,
+    ) {
+        onStageProgress(0.12f)
         val bytes = context.contentResolver.openInputStream(uri)?.use { readBytesCapped(it, MAX_IMPORT_IMAGE_BYTES) }
             ?: error("Cannot open $uri")
         // ImageDecoder applies JPEG/HEIC orientation and produces pixels suitable for processing.
@@ -150,14 +179,20 @@ class MediaImporter @Inject constructor(
         try {
             val mode = EnhanceMode.entries.firstOrNull { it.nativeValue == enhanceMode } ?: EnhanceMode.ORIGINAL
             check(applyImportedImageEnhancement(mutableBitmap, mode)) { "Could not apply ${mode.name} filter" }
-            commitBitmapAsPage(docId, mutableBitmap, mode)
+            onStageProgress(0.55f)
+            commitBitmapAsPage(docId, mutableBitmap, mode, onStageProgress)
             onPageCommitted(1)
         } finally {
             if (!mutableBitmap.isRecycled) mutableBitmap.recycle()
         }
     }
 
-    private suspend fun commitBitmapAsPage(docId: String, bitmap: Bitmap, enhanceMode: EnhanceMode) {
+    private suspend fun commitBitmapAsPage(
+        docId: String,
+        bitmap: Bitmap,
+        enhanceMode: EnhanceMode,
+        onStageProgress: (Float) -> Unit = {},
+    ) {
         var thumb: Bitmap? = null
         try {
             val pageId = UUID.randomUUID().toString()
@@ -165,6 +200,7 @@ class MediaImporter @Inject constructor(
             val encoded = imageEncoder.encode(bitmap, format, imageEncoder.defaultQualityFor(format), enhanceMode = enhanceMode)
             thumb = scaleDownToThumb(bitmap, THUMB_MAX_DIMENSION)
             val thumbBytes = compressJpeg(thumb, THUMB_JPEG_QUALITY)
+            onStageProgress(0.88f)
             val width = bitmap.width
             val height = bitmap.height
             repository.commitPage(docId, pageId, encoded.bytes, thumbBytes, width, height, enhanceMode, encoded.format)

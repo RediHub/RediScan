@@ -20,8 +20,10 @@ class ImportSettingsPrefs @Inject constructor(
     }
 
     companion object {
-        val ALLOWED_DPIS = listOf(300, 400, 500, 600)
-        const val DEFAULT_DPI = 400
+        const val DPI_ADAPTIVE = 0
+        const val ADAPTIVE_VECTOR_FALLBACK_DPI = 300
+        val ALLOWED_DPIS = listOf(DPI_ADAPTIVE, 300, 400, 500, 600)
+        const val DEFAULT_DPI = DPI_ADAPTIVE
         private const val KEY_DPI = "dpi"
     }
 }

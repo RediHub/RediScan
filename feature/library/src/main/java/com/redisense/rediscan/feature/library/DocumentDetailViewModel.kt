@@ -51,6 +51,10 @@ data class DocumentPageUiRow(
     val height: Int,
     val sizeBytes: Long = 0L,
     val addedAtMillis: Long? = null,
+    val isPending: Boolean = false,
+    val isActivelyProcessing: Boolean = false,
+    val processingProgress: Float = 0f,
+    val previewBitmap: Bitmap? = null,
 )
 
 enum class ConflictResolution { KEEP_THIS, KEEP_OTHER, KEEP_BOTH }
@@ -85,11 +89,6 @@ class DocumentDetailViewModel @Inject constructor(
     private val deviceId = deviceIdRepository.deviceId
 
     val documentId: String = checkNotNull(savedStateHandle["documentId"]) { "DocumentDetailScreen requires a documentId nav arg" }
-
-    /** Pages of THIS document still draining through PageProcessingQueue — 0 hides the banner. */
-    val pendingPageCount: StateFlow<Int> = pageProcessingTracker.items
-        .map { items -> items.count { it.docId == documentId && it.status == PageProcessingStatus.PENDING } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     val newPageIds: StateFlow<Set<String>> = newPageBadgeTracker.newPageIds
 
@@ -132,12 +131,97 @@ class DocumentDetailViewModel @Inject constructor(
         .onEach { list -> list.forEach { seenPageIds += it.id } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    /** Pages of THIS document still draining through PageProcessingQueue or ImportWorker — 0 hides the banner. */
+    val pendingPageCount: StateFlow<Int> = combine(
+        rawPages,
+        pageProcessingTracker.items,
+        pageProcessingTracker.importTargetTotalByDoc,
+    ) { committed, items, importTargetByDoc ->
+        val committedCount = committed?.size ?: 0
+        val queuePending = items.count { it.docId == documentId && it.status == PageProcessingStatus.PENDING }
+        val importTarget = importTargetByDoc[documentId] ?: 0
+        val importPending = (importTarget - committedCount - queuePending).coerceAtLeast(0)
+        queuePending + importPending
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
     // Null while the initial Room query is still in flight so the UI never flashes
     // "No pages yet" before a large document loads. Bulk-resolves thumbnail URIs via a
-    // single directory listing instead of N per-page stat() calls.
-    val pages: StateFlow<List<DocumentPageUiRow>?> = rawPages
-        .map { list -> list?.let { buildUiRows(it) } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    // single directory listing instead of N per-page stat() calls, then appends all
+    // in-flight placeholder rows (capture/review batch + PDF import batch) at once.
+    val pages: StateFlow<List<DocumentPageUiRow>?> = combine(
+        rawPages,
+        pageProcessingTracker.items,
+        pageProcessingTracker.importTargetTotalByDoc,
+        pageProcessingTracker.importActiveProgressByDoc,
+    ) { list, processingItems, importTargetByDoc, importProgressByDoc ->
+        if (list == null) return@combine null
+        val committedRows = buildUiRows(list)
+        val pendingItems = processingItems.filter {
+            it.docId == documentId && it.status == PageProcessingStatus.PENDING
+        }
+        val pendingById = pendingItems.associateBy { it.pageId }
+        val committedIds = committedRows.mapTo(HashSet(committedRows.size)) { it.id }
+
+        // Retake-in-place reuses an existing pageId: overlay pending state on that slot.
+        val mergedCommitted = if (pendingById.isEmpty()) {
+            committedRows
+        } else {
+            committedRows.map { row ->
+                val pending = pendingById[row.id]
+                if (pending != null) {
+                    row.copy(
+                        isPending = true,
+                        isActivelyProcessing = pending.active,
+                        processingProgress = pending.progress,
+                        previewBitmap = pending.previewBitmap,
+                    )
+                } else {
+                    row
+                }
+            }
+        }
+
+        val lastRank = mergedCommitted.lastOrNull()?.rank ?: 0L
+        val appendedPending = pendingItems
+            .filter { it.pageId !in committedIds }
+            .mapIndexed { idx, item ->
+                DocumentPageUiRow(
+                    id = item.pageId,
+                    rank = lastRank + idx + 1L,
+                    thumbnailUri = null,
+                    width = 0,
+                    height = 0,
+                    isPending = true,
+                    isActivelyProcessing = item.active,
+                    processingProgress = item.progress,
+                    previewBitmap = item.previewBitmap,
+                )
+            }
+
+        val importTarget = importTargetByDoc[documentId] ?: 0
+        val importRemaining = (importTarget - mergedCommitted.size - appendedPending.size).coerceAtLeast(0)
+        val activeImportProgress = (importProgressByDoc[documentId] ?: 0f).coerceIn(0f, 1f)
+        val importStartRank = lastRank + appendedPending.size + 1L
+        val importPlaceholders = if (importRemaining > 0) {
+            List(importRemaining) { idx ->
+                DocumentPageUiRow(
+                    id = "pending-import-$documentId-${mergedCommitted.size + idx}",
+                    rank = importStartRank + idx,
+                    thumbnailUri = null,
+                    width = 0,
+                    height = 0,
+                    isPending = true,
+                    isActivelyProcessing = idx == 0,
+                    processingProgress = if (idx == 0) activeImportProgress else 0f,
+                    previewBitmap = null,
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        mergedCommitted + appendedPending + importPlaceholders
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** "24 pages · 18.4 MB" header subtitle — both values already on PageEntity, no extra I/O. */
     val headerStats: StateFlow<String> = rawPages
@@ -239,7 +323,7 @@ class DocumentDetailViewModel @Inject constructor(
                 width = page.width,
                 height = page.height,
                 sizeBytes = page.sizeBytes,
-                addedAtMillis = (page.hlcDocId ?: page.hlcBlobHash)?.let { Hlc.parse(it)?.millis },
+                addedAtMillis = (page.hlcDocId ?: page.hlcBlobHash)?.let { Hlc.parse(it).millis },
             )
         }
     }
@@ -303,8 +387,9 @@ class DocumentDetailViewModel @Inject constructor(
 
     fun deleteSelected() {
         val ids = _selectedIds.value
+        if (ids.isEmpty()) return
         viewModelScope.launch {
-            for (id in ids) repository.softDeletePage(id)
+            repository.softDeletePages(ids)
             clearSelection()
         }
     }
@@ -329,14 +414,13 @@ class DocumentDetailViewModel @Inject constructor(
         }
     }
 
-    /** Appends the selected pages onto the end of an existing document [destDocId]. */
+    /** Appends the selected pages onto the end of an existing document [destDocId] in one batch. */
     fun movePagesToDocument(destDocId: String) {
         val ids = _selectedIds.value
+        if (ids.isEmpty()) return
         viewModelScope.launch {
-            for (id in ids) {
-                val page = repository.getPage(id) ?: continue
-                val bytes = repository.readPageBytesOrNull(page) ?: pageBlobFetcher.fetchIfNeeded(page) ?: continue
-                repository.movePageToDocument(id, destDocId, bytes)
+            repository.movePagesToDocument(ids, destDocId) { page ->
+                repository.readPageBytesOrNull(page) ?: pageBlobFetcher.fetchIfNeeded(page)
             }
             clearSelection()
         }
@@ -355,14 +439,13 @@ class DocumentDetailViewModel @Inject constructor(
         }
     }
 
-    /** Copies the selected pages onto the end of an existing document [destDocId] — originals untouched. */
+    /** Copies the selected pages onto the end of an existing document [destDocId] in one batch — originals untouched. */
     fun copyPagesToDocument(destDocId: String) {
         val ids = _selectedIds.value
+        if (ids.isEmpty()) return
         viewModelScope.launch {
-            for (id in ids) {
-                val page = repository.getPage(id) ?: continue
-                val bytes = repository.readPageBytesOrNull(page) ?: pageBlobFetcher.fetchIfNeeded(page) ?: continue
-                repository.copyPageToDocument(id, destDocId, bytes)
+            repository.copyPagesToDocument(ids, destDocId) { page ->
+                repository.readPageBytesOrNull(page) ?: pageBlobFetcher.fetchIfNeeded(page)
             }
             clearSelection()
         }

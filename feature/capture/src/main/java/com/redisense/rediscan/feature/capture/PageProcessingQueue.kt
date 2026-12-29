@@ -97,6 +97,9 @@ class PageProcessingQueue @Inject constructor(
         // on top of the HAL's own. 92 made that generation visibly lossy on top of the warp's own
         // resampling softening; 97 keeps file size sane while making the loss much closer to invisible.
         private const val THUMB_JPEG_QUALITY = 80
+        // Tiny subsampled preview (~128px long edge, ~40KB) for blurred placeholder cards while
+        // full-res warp/encode runs in the serialized queue.
+        private const val PLACEHOLDER_PREVIEW_MAX_DIM = 128
     }
 
     private val jobs = Channel<PageJob>(capacity = Channel.UNLIMITED)
@@ -127,6 +130,14 @@ class PageProcessingQueue @Inject constructor(
         workerScope.launch { for (job in jobs) processJob(job) } // single consumer = "one full-res job at a time"
     }
 
+    /** Pre-registers all pages in a save batch so DocumentDetailScreen renders all placeholder cards at once. */
+    fun registerPendingBatch(docId: String, pageIds: List<String>) {
+        if (pageIds.isEmpty()) return
+        pageProcessingTracker.upsertBatch(
+            pageIds.map { PageProcessingItem(it, docId, PageProcessingStatus.PENDING) },
+        )
+    }
+
     fun enqueue(job: PageJob) {
         upsertTrayItem(TrayItem(job.pageId, thumbnail = null, status = PageJobStatus.PENDING))
         pageProcessingTracker.upsert(PageProcessingItem(job.pageId, job.docId, PageProcessingStatus.PENDING))
@@ -134,6 +145,23 @@ class PageProcessingQueue @Inject constructor(
         _pendingCount.update { it + 1 }
         totalInBatch.incrementAndGet()
         notifyBatchProgress()
+        // Decode a tiny ~128px subsampled preview off the main thread for the blurred placeholder card.
+        workerScope.launch {
+            runCatching {
+                val decoded = StagedImageIO.decodeStagedSampled(job.capturedFile, PLACEHOLDER_PREVIEW_MAX_DIM)
+                    ?: return@runCatching
+                val preview = if (job.rotationDegrees != 0) {
+                    rotateBitmapByDegrees(decoded, job.rotationDegrees).also { rotated ->
+                        if (rotated !== decoded) decoded.recycle()
+                    }
+                } else {
+                    decoded
+                }
+                if (!pageProcessingTracker.updatePreview(job.pageId, preview) && !preview.isRecycled) {
+                    preview.recycle()
+                }
+            }
+        }
         jobs.trySend(job)
     }
 
@@ -156,6 +184,7 @@ class PageProcessingQueue @Inject constructor(
         var generatedThumbnail: Bitmap? = null
         var retainedThumbnail: Bitmap? = null
         try {
+            pageProcessingTracker.updateProgress(job.pageId, 0.08f, active = true)
             val src = withContext(Dispatchers.IO) {
                 val decoded = StagedImageIO.decodeStagedFull(job.capturedFile)
                     ?: error("Failed to decode ${job.capturedFile}")
@@ -163,6 +192,7 @@ class PageProcessingQueue @Inject constructor(
                 if (rotated !== decoded) decoded.recycle()
                 rotated
             }.also { sourceBitmap = it }
+            pageProcessingTracker.updateProgress(job.pageId, 0.25f, active = true)
             val size = job.quad.outputSize(src.width, src.height)
             val dst = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
                 .also { destinationBitmap = it }
@@ -179,6 +209,7 @@ class PageProcessingQueue @Inject constructor(
             if (!warpedAndEnhanced) error("Native warp/enhance failed — see Logcat tag rediscan_imaging")
             // The source is no longer needed after warp; release it before encoding.
             src.recycle()
+            pageProcessingTracker.updateProgress(job.pageId, 0.60f, active = true)
             val warpedAt = SystemClock.elapsedRealtime()
             val enhanceWaitMs = 0L
             val enhanceNativeMs = 0L
@@ -194,6 +225,7 @@ class PageProcessingQueue @Inject constructor(
                 val thumbDeferred = async(Dispatchers.IO) { compressJpeg(thumbBitmap) }
                 imageDeferred.await() to thumbDeferred.await()
             }
+            pageProcessingTracker.updateProgress(job.pageId, 0.88f, active = true)
             val encodedAt = SystemClock.elapsedRealtime()
 
             withContext(Dispatchers.IO) {
@@ -220,15 +252,15 @@ class PageProcessingQueue @Inject constructor(
 
             upsertTrayItem(TrayItem(job.pageId, thumbBitmap, PageJobStatus.DONE))
             retainedThumbnail = thumbBitmap
-            pageProcessingTracker.upsert(PageProcessingItem(job.pageId, job.docId, PageProcessingStatus.DONE))
+            pageProcessingTracker.upsert(PageProcessingItem(job.pageId, job.docId, PageProcessingStatus.DONE, progress = 1f, active = false, previewBitmap = null))
         } catch (e: OutOfMemoryError) {
             Log.w(TAG, "Page ${job.pageId} ran out of memory during processing", e)
             upsertTrayItem(TrayItem(job.pageId, thumbnail = null, status = PageJobStatus.FAILED))
-            pageProcessingTracker.upsert(PageProcessingItem(job.pageId, job.docId, PageProcessingStatus.FAILED))
+            pageProcessingTracker.upsert(PageProcessingItem(job.pageId, job.docId, PageProcessingStatus.FAILED, progress = 0f, active = false, previewBitmap = null))
         } catch (e: Exception) {
             Log.w(TAG, "Page ${job.pageId} failed to process", e)
             upsertTrayItem(TrayItem(job.pageId, thumbnail = null, status = PageJobStatus.FAILED))
-            pageProcessingTracker.upsert(PageProcessingItem(job.pageId, job.docId, PageProcessingStatus.FAILED))
+            pageProcessingTracker.upsert(PageProcessingItem(job.pageId, job.docId, PageProcessingStatus.FAILED, progress = 0f, active = false, previewBitmap = null))
         } finally {
             // Full-resolution staging can be large. Reclaim pixels even when native work,
             // encoding, or storage fails; only the thumbnail published to the UI survives.

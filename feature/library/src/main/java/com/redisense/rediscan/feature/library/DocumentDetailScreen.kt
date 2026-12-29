@@ -6,9 +6,16 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.StartOffset
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -25,11 +32,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +65,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Button
@@ -85,17 +93,26 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlinx.coroutines.flow.first
+import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -488,18 +505,53 @@ fun DocumentDetailScreen(
         } else {
             val currentColumns by rememberUpdatedState(gridColumns)
             val gridState = rememberLazyGridState()
-            var lastAutoScrolledNewTailId by rememberSaveable(viewModel.documentId) { mutableStateOf<String?>(null) }
+            var batchAutoScrolled by rememberSaveable(viewModel.documentId) { mutableStateOf(false) }
+            var lastAutoScrolledFirstId by rememberSaveable(viewModel.documentId) { mutableStateOf<String?>(null) }
+            var pendingScrollTargetIndex by rememberSaveable(viewModel.documentId) { mutableIntStateOf(-1) }
+            var pendingScrollNonce by rememberSaveable(viewModel.documentId) { mutableIntStateOf(0) }
             var previousPageCount by rememberSaveable(viewModel.documentId) { mutableIntStateOf(0) }
-            LaunchedEffect(pages, newPageIds, initialOpenPageId) {
+            val firstPendingIdx = pages.indexOfFirst { it.isPending }
+            val firstNewIdx = pages.indexOfFirst { !it.isPending && it.id in newPageIds }
+            val hasPreExistingPages = pages.any { !it.isPending && it.id !in newPageIds }
+            LaunchedEffect(pages.size, firstPendingIdx, firstNewIdx, hasPreExistingPages, initialOpenPageId) {
                 if (initialOpenPageId != null || draggedId != null || pages.isEmpty()) return@LaunchedEffect
-                val tail = pages.last()
                 val grewWhileOpen = previousPageCount > 0 && pages.size > previousPageCount
-                val addedToExisting = pages.any { it.id !in newPageIds }
-                previousPageCount = pages.size
-                if (tail.id in newPageIds && (addedToExisting || grewWhileOpen) && tail.id != lastAutoScrolledNewTailId) {
-                    lastAutoScrolledNewTailId = tail.id
-                    gridState.animateScrollToItem(pages.lastIndex)
+                if (firstPendingIdx >= 0) {
+                    if (!batchAutoScrolled) {
+                        batchAutoScrolled = true
+                        lastAutoScrolledFirstId = pages[firstPendingIdx].id
+                        // Only auto-scroll when appending to an existing document; opening a brand-new
+                        // PDF/import doc mid-processing stays at page 1.
+                        if (firstPendingIdx > 0 && (hasPreExistingPages || grewWhileOpen)) {
+                            pendingScrollTargetIndex = firstPendingIdx
+                            pendingScrollNonce++
+                        }
+                    }
+                } else if (batchAutoScrolled) {
+                    // Pending batch just finished — record its first committed page ID and do NOT scroll again.
+                    if (firstNewIdx >= 0) {
+                        lastAutoScrolledFirstId = pages[firstNewIdx].id
+                    }
+                    batchAutoScrolled = false
+                } else if (firstNewIdx >= 0) {
+                    val firstNewId = pages[firstNewIdx].id
+                    if ((hasPreExistingPages || grewWhileOpen) && firstNewId != lastAutoScrolledFirstId) {
+                        lastAutoScrolledFirstId = firstNewId
+                        if (firstNewIdx > 0) {
+                            pendingScrollTargetIndex = firstNewIdx
+                            pendingScrollNonce++
+                        }
+                    }
                 }
+                previousPageCount = pages.size
+            }
+            // Dedicated scroll effect keyed ONLY on pendingScrollNonce so per-page progress
+            // ticks or earlier placeholders finishing never cancel or re-trigger the scroll.
+            LaunchedEffect(pendingScrollNonce) {
+                val targetIndex = pendingScrollTargetIndex
+                if (pendingScrollNonce == 0 || targetIndex < 0) return@LaunchedEffect
+                snapshotFlow { gridState.layoutInfo.totalItemsCount }.first { it > targetIndex }
+                gridState.animateScrollToItem(targetIndex)
             }
             LazyVerticalGrid(
                 state = gridState,
@@ -509,7 +561,7 @@ fun DocumentDetailScreen(
                     .weight(1f)
                     .longPressSelectOrReorder(
                         gridState = gridState,
-                        orderedIds = { orderedPages.map { it.id } },
+                        orderedIds = { orderedPages.filterNot { it.isPending }.map { it.id } },
                         currentSelection = { selectedIds },
                         onSelectionChange = viewModel::setSelectedIds,
                         onReorderStart = { pageId, pointerOffset, grabOffset ->
@@ -520,8 +572,9 @@ fun DocumentDetailScreen(
                         },
                         onReorderMove = { pageId, pointerOffset, targetIndex ->
                             directDragPointer = pointerOffset
+                            val committedCount = orderedPages.count { !it.isPending }
                             val currentIndex = orderedPages.indexOfFirst { it.id == pageId }
-                            if (currentIndex < 0 || targetIndex == null || targetIndex == currentIndex) {
+                            if (currentIndex < 0 || targetIndex == null || targetIndex >= committedCount || targetIndex == currentIndex) {
                                 false
                             } else {
                                 val firstIdx = gridState.firstVisibleItemIndex
@@ -542,7 +595,7 @@ fun DocumentDetailScreen(
                                 everMovedSlot = everMovedSlot,
                             )
                             if (outcome.commitReorder) {
-                                viewModel.commitReorder(orderedPages.map { it.id })
+                                viewModel.commitReorder(orderedPages.filterNot { it.isPending }.map { it.id })
                             }
                             if (outcome.clearSelection) {
                                 viewModel.clearSelection()
@@ -619,6 +672,7 @@ fun DocumentDetailScreen(
                         onCellSizeChanged = { reorderCellSize = it },
                         onBoundsChanged = { pageCardBounds[page.id] = it },
                         onClick = {
+                            if (page.isPending) return@PageCell
                             if (selectionMode) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 viewModel.toggleSelected(page.id)
@@ -627,19 +681,26 @@ fun DocumentDetailScreen(
                             }
                         },
                         onLongClick = {
+                            if (page.isPending) return@PageCell
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             viewModel.toggleSelected(page.id)
                         },
-                        onDragStart = { draggedId = page.id; dragOffset = Offset.Zero },
+                        onDragStart = {
+                            if (page.isPending) return@PageCell
+                            draggedId = page.id
+                            dragOffset = Offset.Zero
+                        },
                         onDragEnd = {
-                            viewModel.commitReorder(orderedPages.map { it.id })
+                            viewModel.commitReorder(orderedPages.filterNot { it.isPending }.map { it.id })
                             draggedId = null
                             dragOffset = Offset.Zero
                         },
                         onDrag = { delta ->
+                            if (page.isPending) return@PageCell
+                            val committedCount = orderedPages.count { !it.isPending }
                             val currentIndex = orderedPages.indexOfFirst { it.id == page.id }
-                            val drag = pageReorderDrag(currentIndex, orderedPages.size, gridColumns, reorderCellSize, dragOffset + delta)
-                            if (drag.index != currentIndex) {
+                            val drag = pageReorderDrag(currentIndex, committedCount, gridColumns, reorderCellSize, dragOffset + delta)
+                            if (drag.index != currentIndex && drag.index < committedCount) {
                                 val firstIdx = gridState.firstVisibleItemIndex
                                 val firstOff = gridState.firstVisibleItemScrollOffset
                                 orderedPages = orderedPages.movePageToIndex(currentIndex, drag.index)
@@ -725,9 +786,11 @@ fun DocumentDetailScreen(
 
     previewPageId?.takeIf { hasLoadedPages }?.let { pageId ->
         val pageBusy by viewModel.pageBusy.collectAsStateWithLifecycle()
+        val committedPages = orderedPages.filterNot { it.isPending }
+        if (committedPages.isNotEmpty()) {
         PagePreviewPager(
-            pages = orderedPages,
-            initialIndex = orderedPages.indexOfFirst { it.id == pageId }.coerceAtLeast(0),
+            pages = committedPages,
+            initialIndex = committedPages.indexOfFirst { it.id == pageId }.coerceAtLeast(0),
             resolveUri = viewModel::resolvePreviewUri,
             highlightQuery = previewSearchQuery,
             loadHighlights = viewModel::loadSearchHighlights,
@@ -745,6 +808,7 @@ fun DocumentDetailScreen(
             isDualPane = isDualPane,
             onDismiss = { if (cameFromSearch) onNavigateBack() else previewPageId = null },
         )
+        }
     }
 
     if (showFolderPicker) {
@@ -1349,25 +1413,48 @@ private fun PageCell(
     )
     val accent = MaterialTheme.colorScheme.primary
     val borderColor by animateColorAsState(
-        targetValue = if (selected) accent else Color.White.copy(alpha = 0.10f),
+        targetValue = when {
+            page.isPending -> Color.Transparent
+            selected -> accent
+            else -> Color.White.copy(alpha = 0.10f)
+        },
         animationSpec = tween(180),
         label = "pageBorderColor",
     )
     val borderWidth by animateDpAsState(
-        targetValue = if (selected) 2.5.dp else 1.dp,
+        targetValue = if (selected && !page.isPending) 2.5.dp else 1.dp,
         animationSpec = tween(180),
         label = "pageBorderWidth",
     )
+    val pendingOverlayAlpha by animateFloatAsState(
+        targetValue = if (page.isPending) 1f else 0f,
+        animationSpec = tween(340),
+        label = "pendingOverlayAlpha",
+    )
+    var lastPreviewBitmap by remember(page.id) { mutableStateOf(page.previewBitmap) }
+    if (page.previewBitmap != null && !page.previewBitmap.isRecycled) {
+        lastPreviewBitmap = page.previewBitmap
+    } else if (pendingOverlayAlpha <= 0.01f && !page.isPending) {
+        lastPreviewBitmap = null
+    }
+    val activePreviewBitmap = lastPreviewBitmap?.takeUnless { it.isRecycled }
 
     val cardShape = RoundedCornerShape(10.dp)
     val thumbBackdropLayer = rememberGraphicsLayer()
     var footerOffset by remember { mutableStateOf(Offset.Zero) }
     val supportsBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val isCompact = gridColumns >= 4
-    val metaLabel = remember(page.addedAtMillis, page.sizeBytes, isCompact) {
-        formatPageDateAndSize(page.addedAtMillis, page.sizeBytes, compact = isCompact)
+    val metaLabel = remember(page.addedAtMillis, page.sizeBytes, page.isPending, page.isActivelyProcessing, page.processingProgress, isCompact) {
+        when {
+            page.isPending && page.isActivelyProcessing && page.processingProgress > 0f ->
+                "Processing ${(page.processingProgress * 100f).roundToInt()}%"
+            page.isPending && page.isActivelyProcessing -> "Processing…"
+            page.isPending -> "Queued"
+            else -> formatPageDateAndSize(page.addedAtMillis, page.sizeBytes, compact = isCompact)
+        }
     }
     val pageNumText = remember(pageNumber) { "%02d".format(pageNumber) }
+    val showNewAccent = isNew || page.isPending
 
     Box(
         modifier = modifier
@@ -1390,9 +1477,14 @@ private fun PageCell(
             // level in PointerEventPass.Initial (longPressSelectOrReorder) so release is consumed
             // before child clickable sees it. Inside reorder mode, each cell handles plain drag.
             .then(
-                if (reorderMode) {
+                if (page.isPending) {
+                    Modifier
+                } else if (reorderMode) {
+                    // Long-press anywhere on the card picks it up, while immediate vertical swipes
+                    // scroll the LazyVerticalGrid normally (no accidental page drags while scrolling).
+                    // The top-right drag handle below still allows instant drag with zero hold delay.
                     Modifier.pointerInput(page.id) {
-                        detectDragGestures(
+                        detectDragGesturesAfterLongPress(
                             onDragStart = { currentOnDragStart() },
                             onDragEnd = { currentOnDragEnd() },
                             onDragCancel = { currentOnDragEnd() },
@@ -1422,6 +1514,37 @@ private fun PageCell(
                             drawContent()
                         }
                     },
+            )
+        }
+
+        // Blurred + darkened placeholder preview that smoothly fades out once the real thumbnail lands.
+        if (page.isPending || pendingOverlayAlpha > 0.01f) {
+            if (activePreviewBitmap != null) {
+                Image(
+                    bitmap = activePreviewBitmap.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.08f
+                            scaleY = 1.08f
+                            alpha = pendingOverlayAlpha
+                        }
+                        .then(if (supportsBlur) Modifier.blur(12.dp) else Modifier),
+                )
+            }
+            // Dark scrim prevents white document paper from blending into the white outline progress ring.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        if (activePreviewBitmap != null) {
+                            Color(0xFF0C0D10).copy(alpha = 0.52f * pendingOverlayAlpha)
+                        } else {
+                            Color(0xFF1C1E23).copy(alpha = pendingOverlayAlpha)
+                        },
+                    ),
             )
         }
 
@@ -1472,7 +1595,7 @@ private fun PageCell(
                     modifier = Modifier
                         .border(
                             1.dp,
-                            if (isNew) NewItemBadgeAccent else Color.White.copy(alpha = 0.72f),
+                            if (showNewAccent) NewItemBadgeAccent else Color.White.copy(alpha = 0.72f),
                             RoundedCornerShape(4.dp),
                         )
                         .padding(
@@ -1483,7 +1606,7 @@ private fun PageCell(
                 ) {
                     Text(
                         text = pageNumText,
-                        color = if (isNew) NewItemBadgeAccent else Color.White,
+                        color = if (showNewAccent) NewItemBadgeAccent else Color.White,
                         fontSize = when (gridColumns) {
                             2 -> 12.sp
                             3 -> 10.5.sp
@@ -1493,7 +1616,7 @@ private fun PageCell(
                         maxLines = 1,
                     )
                 }
-                if (metaLabel.isNotEmpty() || isNew) {
+                if (metaLabel.isNotEmpty() || showNewAccent) {
                     Row(
                         modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1527,9 +1650,58 @@ private fun PageCell(
             }
         }
 
+        // Vertical shimmer + white perimeter outline progress ring (composed only while pending/fading).
+        if (page.isPending || pendingOverlayAlpha > 0.01f) {
+            PagePlaceholderOverlay(
+                pageNumber = pageNumber,
+                isActivelyProcessing = page.isActivelyProcessing,
+                progress = page.processingProgress,
+                overlayAlpha = pendingOverlayAlpha,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // Reorder-mode drag handle: instant zero-delay drag when grabbed directly, while
+        // swiping anywhere else on the card scrolls the grid smoothly.
+        AnimatedVisibility(
+            visible = reorderMode && !page.isPending,
+            enter = fadeIn(tween(150)) + scaleIn(tween(150)),
+            exit = fadeOut(tween(120)) + scaleOut(tween(120)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF101115).copy(alpha = 0.72f))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                    .pointerInput(page.id) {
+                        detectDragGestures(
+                            onDragStart = { currentOnDragStart() },
+                            onDragEnd = { currentOnDragEnd() },
+                            onDragCancel = { currentOnDragEnd() },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                currentOnDrag(dragAmount)
+                            },
+                        )
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.DragIndicator,
+                    contentDescription = "Drag to reorder",
+                    tint = Color.White.copy(alpha = 0.90f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
         // Animated circular selection badge.
         AnimatedVisibility(
-            visible = selectionMode,
+            visible = selectionMode && !page.isPending,
             enter = scaleIn(spring(dampingRatio = 0.68f, stiffness = 460f)) + fadeIn(tween(150)),
             exit = scaleOut(tween(140)) + fadeOut(tween(120)),
             modifier = Modifier
@@ -1541,6 +1713,167 @@ private fun PageCell(
                 size = 22.dp,
                 unselectedBg = Color.Black.copy(alpha = 0.42f),
                 unselectedStroke = Color.White.copy(alpha = 0.85f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PagePlaceholderOverlay(
+    pageNumber: Int,
+    isActivelyProcessing: Boolean,
+    progress: Float,
+    overlayAlpha: Float,
+    modifier: Modifier = Modifier,
+) {
+    val staggerMs = (pageNumber % 6) * 140
+    val infiniteTransition = rememberInfiniteTransition(label = "pagePlaceholderTransition")
+    val shimmerFraction by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1550, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+            initialStartOffset = StartOffset(staggerMs),
+        ),
+        label = "pageShimmer",
+    )
+    val indeterminatePhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+            initialStartOffset = StartOffset(staggerMs),
+        ),
+        label = "pageOutlineLoop",
+    )
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(260),
+        label = "pageOutlineProgress",
+    )
+    val trackPath = remember { Path() }
+    val segmentPath = remember { Path() }
+    val pathMeasure = remember { PathMeasure() }
+
+    Box(modifier = modifier) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            if (w <= 4f || h <= 4f) return@Canvas
+
+            // Vertical light shine sweeping top -> bottom.
+            val bandHeight = h * 1.2f
+            val bandTop = -bandHeight + shimmerFraction * (h + bandHeight * 1.15f)
+            val peakAlpha = 0.22f * overlayAlpha
+            drawRect(
+                brush = Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.32f to Color.White.copy(alpha = peakAlpha * 0.45f),
+                    0.50f to Color.White.copy(alpha = peakAlpha),
+                    0.68f to Color.White.copy(alpha = peakAlpha * 0.45f),
+                    1f to Color.Transparent,
+                    startY = bandTop,
+                    endY = bandTop + bandHeight,
+                ),
+            )
+
+            // Rounded-rect perimeter progress outline starting top-center clockwise.
+            val strokePx = 2.dp.toPx()
+            val inset = strokePx / 2f
+            val cornerR = 10.dp.toPx().coerceAtMost(minOf(w, h) / 2f - inset).coerceAtLeast(1f)
+            trackPath.reset()
+            trackPath.moveTo(w / 2f, inset)
+            trackPath.lineTo(w - cornerR - inset, inset)
+            trackPath.arcTo(
+                rect = Rect(w - 2f * cornerR - inset, inset, w - inset, inset + 2f * cornerR),
+                startAngleDegrees = -90f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = false,
+            )
+            trackPath.lineTo(w - inset, h - cornerR - inset)
+            trackPath.arcTo(
+                rect = Rect(w - 2f * cornerR - inset, h - 2f * cornerR - inset, w - inset, h - inset),
+                startAngleDegrees = 0f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = false,
+            )
+            trackPath.lineTo(cornerR + inset, h - inset)
+            trackPath.arcTo(
+                rect = Rect(inset, h - 2f * cornerR - inset, inset + 2f * cornerR, h - inset),
+                startAngleDegrees = 90f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = false,
+            )
+            trackPath.lineTo(inset, cornerR + inset)
+            trackPath.arcTo(
+                rect = Rect(inset, inset, inset + 2f * cornerR, inset + 2f * cornerR),
+                startAngleDegrees = 180f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = false,
+            )
+            trackPath.close()
+
+            drawPath(
+                path = trackPath,
+                color = Color.White.copy(alpha = 0.20f * overlayAlpha),
+                style = Stroke(width = strokePx),
+            )
+
+            pathMeasure.setPath(trackPath, forceClosed = true)
+            val len = pathMeasure.length
+            if (len > 0f) {
+                segmentPath.reset()
+                if (isActivelyProcessing && animatedProgress > 0f) {
+                    pathMeasure.getSegment(
+                        startDistance = 0f,
+                        stopDistance = len * animatedProgress,
+                        destination = segmentPath,
+                        startWithMoveTo = true,
+                    )
+                } else {
+                    val arcLen = len * 0.24f
+                    val start = len * indeterminatePhase
+                    val end = start + arcLen
+                    if (end <= len) {
+                        pathMeasure.getSegment(start, end, segmentPath, startWithMoveTo = true)
+                    } else {
+                        pathMeasure.getSegment(start, len, segmentPath, startWithMoveTo = true)
+                        pathMeasure.getSegment(0f, end - len, segmentPath, startWithMoveTo = true)
+                    }
+                }
+                drawPath(
+                    path = segmentPath,
+                    color = Color.White.copy(alpha = overlayAlpha),
+                    style = Stroke(width = strokePx * 1.1f, cap = StrokeCap.Round),
+                )
+            }
+        }
+
+        // Compact top-right status pill ("Queued" / "42%").
+        val pillText = if (isActivelyProcessing && animatedProgress > 0f) {
+            "${(animatedProgress * 100f).roundToInt()}%"
+        } else if (isActivelyProcessing) {
+            "Saving…"
+        } else {
+            "Queued"
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(6.dp)
+                .graphicsLayer { alpha = overlayAlpha }
+                .background(Color(0xFF101115).copy(alpha = 0.68f), CircleShape)
+                .border(0.5.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = pillText,
+                color = Color.White.copy(alpha = 0.88f),
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
             )
         }
     }

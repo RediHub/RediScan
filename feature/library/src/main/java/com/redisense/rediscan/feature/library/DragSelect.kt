@@ -220,25 +220,51 @@ internal fun Modifier.longPressSelectOrReorder(
     val latestOnReorderMove by rememberUpdatedState(onReorderMove)
     val latestOnReorderEnd by rememberUpdatedState(onReorderEnd)
     var activeReorder by remember { mutableStateOf<ActiveDirectReorder?>(null) }
+    var activeDragSelect by remember { mutableStateOf<ActiveDragSelect?>(null) }
     var everMovedSlotRef by remember { mutableStateOf(false) }
 
-    LaunchedEffect(activeReorder != null, gridState) {
-        if (activeReorder == null) return@LaunchedEffect
+    LaunchedEffect(activeReorder != null || activeDragSelect != null, gridState) {
+        if (activeReorder == null && activeDragSelect == null) return@LaunchedEffect
         var lastFrameNanos = 0L
-        while (activeReorder != null) {
+        while (activeReorder != null || activeDragSelect != null) {
             withFrameNanos { frameNanos ->
                 val dtSec = if (lastFrameNanos == 0L) 0f else ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceAtMost(0.05f)
                 lastFrameNanos = frameNanos
-                val state = activeReorder ?: return@withFrameNanos
                 val viewportHeight = gridState.layoutInfo.viewportSize.height.toFloat()
-                val velocity = computeDragSelectEdgeVelocityPxPerSec(state.pointerOffset.y, viewportHeight, edgeZonePx)
-                if (velocity != 0f && dtSec > 0f) {
-                    val scrolled = gridState.dispatchRawDelta(velocity * dtSec)
-                    if (scrolled != 0f) {
-                        val target = gridState.hitTestItemIndex(state.pointerOffset, latestOrderedIds())
-                        if (latestOnReorderMove(state.pageId, state.pointerOffset, target)) {
-                            everMovedSlotRef = true
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                val reorderState = activeReorder
+                val selectState = activeDragSelect
+                if (reorderState != null) {
+                    val velocity = computeDragSelectEdgeVelocityPxPerSec(reorderState.pointerOffset.y, viewportHeight, edgeZonePx)
+                    if (velocity != 0f && dtSec > 0f) {
+                        val scrolled = gridState.dispatchRawDelta(velocity * dtSec)
+                        if (scrolled != 0f) {
+                            val target = gridState.hitTestItemIndex(reorderState.pointerOffset, latestOrderedIds())
+                            if (latestOnReorderMove(reorderState.pageId, reorderState.pointerOffset, target)) {
+                                everMovedSlotRef = true
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                    }
+                } else if (selectState != null) {
+                    val velocity = computeDragSelectEdgeVelocityPxPerSec(selectState.pointerOffset.y, viewportHeight, edgeZonePx)
+                    if (velocity != 0f && dtSec > 0f) {
+                        val scrolled = gridState.dispatchRawDelta(velocity * dtSec)
+                        if (scrolled != 0f) {
+                            val ids = latestOrderedIds()
+                            val target = gridState.hitTestItemIndex(selectState.pointerOffset, ids)
+                            if (target != null && target != selectState.lastTargetIndex) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                latestOnSelectionChange(
+                                    computeDragSelectRangeIds(
+                                        orderedIds = ids,
+                                        baseSelection = selectState.baseSelection,
+                                        anchorIndex = selectState.anchorIndex,
+                                        currentIndex = target,
+                                        selectMode = selectState.selectMode,
+                                    ),
+                                )
+                                activeDragSelect = selectState.copy(lastTargetIndex = target)
+                            }
                         }
                     }
                 }
@@ -247,47 +273,171 @@ internal fun Modifier.longPressSelectOrReorder(
     }
 
     this.pointerInput(gridState, enabled) {
-        var anchorPageId: String? = null
-        var initialIndex = -1
-        var wasInSelectionMode = false
-        var reorderEngaged = false
-        var accumulatedDrag = Offset.Zero
-        var grabOffset = Offset.Zero
+        val touchSlopPx = viewConfig.touchSlop
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val idsAtDown = latestOrderedIds()
+            val baseAtDown = latestSelection()
+            val inSelectionMode = baseAtDown.isNotEmpty()
+            val downAnchor = gridState.hitTestDirectItemIndex(down.position, idsAtDown)
 
-        detectDragSelectAfterLongPress(
-            onDragStart = { startOffset ->
-                val ids = latestOrderedIds()
-                val anchor = gridState.hitTestDirectItemIndex(startOffset, ids)
-                    ?: return@detectDragSelectAfterLongPress false
-                val pageId = ids[anchor]
-                val base = latestSelection()
-                wasInSelectionMode = base.isNotEmpty()
-                val nextSelection = if (pageId in base) base - pageId else base + pageId
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                latestOnSelectionChange(nextSelection)
-                anchorPageId = pageId
-                initialIndex = anchor
-                reorderEngaged = false
-                everMovedSlotRef = false
-                accumulatedDrag = Offset.Zero
-                grabOffset = gridState.itemVisualTopLeft(pageId)?.let { startOffset - it } ?: Offset.Zero
-                true
-            },
-            onDrag = { change ->
-                val pageId = anchorPageId ?: return@detectDragSelectAfterLongPress
-                val delta = change.positionChangeIgnoreConsumed()
-                if (!reorderEngaged) {
-                    accumulatedDrag += delta
-                    if (shouldEngageDirectReorder(
-                            wasInSelectionMode = wasInSelectionMode,
-                            pageCount = latestOrderedIds().size,
-                            accumulatedDrag = accumulatedDrag,
-                            slopPx = reorderSlopPx,
-                        )
-                    ) {
-                        reorderEngaged = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        latestOnReorderStart(pageId, change.position, grabOffset)
+            // Selection mode + finger placed on an UNSELECTED page: dragging immediately selects a
+            // range and edge-scrolls (no second long-press required). Tapping without crossing slop
+            // leaves the event unconsumed so child clickable toggles that single page normally.
+            if (inSelectionMode && downAnchor != null && idsAtDown[downAnchor] !in baseAtDown) {
+                val pointerId = down.id
+                var dragEngaged = false
+                var totalDelta = Offset.Zero
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == pointerId }
+                        if (change == null) {
+                            if (dragEngaged) event.changes.forEach { it.consume() }
+                            if (event.changes.none { it.pressed }) break
+                            continue
+                        }
+                        if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                            if (dragEngaged) change.consume()
+                            break
+                        }
+                        if (!dragEngaged) {
+                            totalDelta += change.positionChangeIgnoreConsumed()
+                            if (hypot(totalDelta.x.toDouble(), totalDelta.y.toDouble()) >= touchSlopPx) {
+                                dragEngaged = true
+                                change.consume()
+                                val ids = latestOrderedIds()
+                                val anchor = downAnchor.coerceIn(ids.indices)
+                                val base = latestSelection()
+                                val target = gridState.hitTestItemIndex(change.position, ids) ?: anchor
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                latestOnSelectionChange(
+                                    computeDragSelectRangeIds(ids, base, anchor, target, selectMode = true),
+                                )
+                                activeDragSelect = ActiveDragSelect(
+                                    anchorIndex = anchor,
+                                    baseSelection = base,
+                                    selectMode = true,
+                                    pointerOffset = change.position,
+                                    lastTargetIndex = target,
+                                )
+                            }
+                        } else {
+                            val moved = change.positionChangedIgnoreConsumed()
+                            change.consume()
+                            if (moved) {
+                                val selState = activeDragSelect ?: continue
+                                val ids = latestOrderedIds()
+                                val target = gridState.hitTestItemIndex(change.position, ids) ?: selState.lastTargetIndex
+                                if (target != selState.lastTargetIndex) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    latestOnSelectionChange(
+                                        computeDragSelectRangeIds(
+                                            orderedIds = ids,
+                                            baseSelection = selState.baseSelection,
+                                            anchorIndex = selState.anchorIndex,
+                                            currentIndex = target,
+                                            selectMode = selState.selectMode,
+                                        ),
+                                    )
+                                }
+                                activeDragSelect = selState.copy(pointerOffset = change.position, lastTargetIndex = target)
+                            }
+                        }
+                    }
+                } finally {
+                    activeDragSelect = null
+                }
+                return@awaitEachGesture
+            }
+
+            // Normal mode (or long-press on a selected page): wait for long-press.
+            val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+            val ids = latestOrderedIds()
+            val anchor = gridState.hitTestDirectItemIndex(longPress.position, ids) ?: return@awaitEachGesture
+            val pageId = ids[anchor]
+            val base = latestSelection()
+            val wasInSelectionMode = base.isNotEmpty()
+            val selectMode = pageId !in base
+            val nextSelection = if (selectMode) base + pageId else base - pageId
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            latestOnSelectionChange(nextSelection)
+
+            var reorderEngaged = false
+            everMovedSlotRef = false
+            var accumulatedDrag = Offset.Zero
+            val grabOffset = gridState.itemVisualTopLeft(pageId)?.let { longPress.position - it } ?: Offset.Zero
+            if (wasInSelectionMode) {
+                activeDragSelect = ActiveDragSelect(
+                    anchorIndex = anchor,
+                    baseSelection = base,
+                    selectMode = selectMode,
+                    pointerOffset = longPress.position,
+                    lastTargetIndex = anchor,
+                )
+            }
+            try {
+                val pointerId = longPress.id
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == pointerId }
+                    if (change == null) {
+                        event.changes.forEach { it.consume() }
+                        if (event.changes.none { it.pressed }) break
+                        continue
+                    }
+                    if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                        change.consume()
+                        break
+                    }
+                    val moved = change.positionChangedIgnoreConsumed()
+                    change.consume()
+                    if (!moved) continue
+
+                    val selState = activeDragSelect
+                    if (selState != null) {
+                        val currentIds = latestOrderedIds()
+                        val target = gridState.hitTestItemIndex(change.position, currentIds) ?: selState.lastTargetIndex
+                        if (target != selState.lastTargetIndex) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnSelectionChange(
+                                computeDragSelectRangeIds(
+                                    orderedIds = currentIds,
+                                    baseSelection = selState.baseSelection,
+                                    anchorIndex = selState.anchorIndex,
+                                    currentIndex = target,
+                                    selectMode = selState.selectMode,
+                                ),
+                            )
+                        }
+                        activeDragSelect = selState.copy(pointerOffset = change.position, lastTargetIndex = target)
+                        continue
+                    }
+
+                    val delta = change.positionChangeIgnoreConsumed()
+                    if (!reorderEngaged) {
+                        accumulatedDrag += delta
+                        if (shouldEngageDirectReorder(
+                                wasInSelectionMode = wasInSelectionMode,
+                                pageCount = latestOrderedIds().size,
+                                accumulatedDrag = accumulatedDrag,
+                                slopPx = reorderSlopPx,
+                            )
+                        ) {
+                            reorderEngaged = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnReorderStart(pageId, change.position, grabOffset)
+                            activeReorder = ActiveDirectReorder(
+                                pageId = pageId,
+                                pointerOffset = change.position,
+                                grabOffset = grabOffset,
+                            )
+                            val target = gridState.hitTestDirectItemIndex(change.position, latestOrderedIds())
+                            if (latestOnReorderMove(pageId, change.position, target)) {
+                                everMovedSlotRef = true
+                            }
+                        }
+                    } else {
                         activeReorder = ActiveDirectReorder(
                             pageId = pageId,
                             pointerOffset = change.position,
@@ -296,39 +446,21 @@ internal fun Modifier.longPressSelectOrReorder(
                         val target = gridState.hitTestDirectItemIndex(change.position, latestOrderedIds())
                         if (latestOnReorderMove(pageId, change.position, target)) {
                             everMovedSlotRef = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                     }
-                } else {
-                    activeReorder = ActiveDirectReorder(
-                        pageId = pageId,
-                        pointerOffset = change.position,
-                        grabOffset = grabOffset,
-                    )
-                    val target = gridState.hitTestDirectItemIndex(change.position, latestOrderedIds())
-                    if (latestOnReorderMove(pageId, change.position, target)) {
-                        everMovedSlotRef = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    }
                 }
-            },
-            onDragEnd = {
-                val pageId = anchorPageId
-                val startIdx = initialIndex
-                val wasSelMode = wasInSelectionMode
+            } finally {
                 val moved = everMovedSlotRef
                 val engaged = reorderEngaged
-                anchorPageId = null
-                initialIndex = -1
-                reorderEngaged = false
                 everMovedSlotRef = false
-                accumulatedDrag = Offset.Zero
-                grabOffset = Offset.Zero
                 activeReorder = null
-                if (pageId != null && engaged) {
-                    latestOnReorderEnd(pageId, startIdx, moved, wasSelMode)
+                activeDragSelect = null
+                if (engaged) {
+                    latestOnReorderEnd(pageId, anchor, moved, wasInSelectionMode)
                 }
-            },
-        )
+            }
+        }
     }
 }
 

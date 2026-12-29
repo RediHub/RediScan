@@ -81,6 +81,58 @@ object ProgressNotifications {
         NotificationManagerCompat.from(context).notify(notificationId, notification)
     }
 
+    fun buildImportForegroundNotification(
+        context: Context,
+        current: Int,
+        total: Int,
+    ): Notification {
+        ensureChannel(context)
+        val launchIntent = Intent().apply {
+            setClassName(context.packageName, "com.redisense.rediscan.app.MainActivity")
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            IMPORT_NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val indeterminate = total <= 0
+        val text = if (indeterminate) {
+            if (current > 0) "$current done" else "Preparing import…"
+        } else {
+            "$current of $total pages"
+        }
+        return NotificationCompat.Builder(context, CHANNEL_ID)
+            .setContentTitle("Importing pages")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(pendingIntent)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setProgress(if (indeterminate) 0 else total, current.coerceAtLeast(0), indeterminate)
+            .build()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun notifyImportProgress(
+        context: Context,
+        current: Int,
+        total: Int,
+        force: Boolean = false,
+    ) {
+        val now = System.currentTimeMillis()
+        val isFinal = total > 0 && current >= total
+        if (!force && !isFinal && now - (lastPostAtMs[IMPORT_NOTIFICATION_ID] ?: 0L) < MIN_INTERVAL_MS) return
+        lastPostAtMs[IMPORT_NOTIFICATION_ID] = now
+        activeNotificationIds.add(IMPORT_NOTIFICATION_ID)
+        NotificationManagerCompat.from(context).notify(
+            IMPORT_NOTIFICATION_ID,
+            buildImportForegroundNotification(context, current, total),
+        )
+    }
+
     fun buildSyncForegroundNotification(
         context: Context,
         phase: String,

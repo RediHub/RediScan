@@ -127,10 +127,11 @@ internal fun SettingsScanningSection(
     }
     SettingsRowDivider()
     Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 6.dp)) {
+        val dpiLabel = if (importDpi == ImportSettingsPrefs.DPI_ADAPTIVE) "Adaptive" else "$importDpi DPI"
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Import quality", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             SettingsInfoButton("Import quality", SettingsHelp.IMPORT_QUALITY)
-            Text("$importDpi DPI", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
+            Text(dpiLabel, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
         }
         val options = ImportSettingsPrefs.ALLOWED_DPIS
         val sliderColors = SliderDefaults.colors()
@@ -140,8 +141,15 @@ internal fun SettingsScanningSection(
             thumb = { Box(Modifier.size(20.dp).background(MaterialTheme.colorScheme.primary, CircleShape)) },
             track = { state -> SliderDefaults.Track(sliderState = state, modifier = Modifier.height(4.dp),
                 colors = sliderColors, thumbTrackGapSize = 0.dp, drawStopIndicator = null) })
-        Text("Higher quality uses more storage.", style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            if (importDpi == ImportSettingsPrefs.DPI_ADAPTIVE) {
+                "Matches source image DPI; 300 DPI for vector PDFs."
+            } else {
+                "Caps at $importDpi DPI without upscaling lower-DPI scans."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

@@ -57,6 +57,7 @@ fun ImportDestinationScreen(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
     busy: Boolean = false,
+    showCornerDetectionOption: Boolean = true,
 ) {
     var showFolderPicker by remember { mutableStateOf(false) }
     var skipCornerDetection by remember { mutableStateOf(false) }
@@ -155,34 +156,36 @@ fun ImportDestinationScreen(
                     }
                 }
             }
-            RsSectionHeader("Options")
-            RsGroupedCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !busy) { skipCornerDetection = !skipCornerDetection }
-                        .padding(horizontal = 18.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Skip corner detection",
-                            fontFamily = RsTokens.SecFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 16.sp,
-                            color = RsTokens.TextPrimary,
-                        )
-                        Text(
-                            "Keep full images without auto-cropping",
-                            fontFamily = RsTokens.SecFontFamily,
-                            fontSize = 13.sp,
-                            color = RsTokens.TextSecondary,
+            if (showCornerDetectionOption) {
+                RsSectionHeader("Options")
+                RsGroupedCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) { skipCornerDetection = !skipCornerDetection }
+                            .padding(horizontal = 18.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Skip corner detection",
+                                fontFamily = RsTokens.SecFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 16.sp,
+                                color = RsTokens.TextPrimary,
+                            )
+                            Text(
+                                "Keep full images without auto-cropping",
+                                fontFamily = RsTokens.SecFontFamily,
+                                fontSize = 13.sp,
+                                color = RsTokens.TextSecondary,
+                            )
+                        }
+                        RsCircleCheckToggle(
+                            checked = skipCornerDetection,
                         )
                     }
-                    RsCircleCheckToggle(
-                        checked = skipCornerDetection,
-                    )
                 }
             }
         }

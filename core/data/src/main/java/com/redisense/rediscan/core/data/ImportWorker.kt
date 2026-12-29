@@ -1,16 +1,21 @@
 package com.redisense.rediscan.core.data
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
+import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import java.io.File
 import com.redisense.rediscan.core.imaging.EnhanceMode
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -55,31 +60,89 @@ class ImportWorker @AssistedInject constructor(
     @Assisted params: WorkerParameters,
     private val importer: MediaImporter,
     private val checkpointDao: ImportCheckpointDao,
+    private val pageProcessingTracker: PageProcessingTracker,
 ) : CoroutineWorker(context, params) {
+    override suspend fun getForegroundInfo(): ForegroundInfo =
+        createForegroundInfo(current = 0, total = 0)
+
+    private fun createForegroundInfo(current: Int, total: Int): ForegroundInfo {
+        val notification = ProgressNotifications.buildImportForegroundNotification(applicationContext, current, total)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                ProgressNotifications.IMPORT_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            ForegroundInfo(ProgressNotifications.IMPORT_NOTIFICATION_ID, notification)
+        }
+    }
+
+    private suspend fun promoteToForeground(current: Int, total: Int) {
+        try {
+            setForeground(createForegroundInfo(current, total))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                Log.w(TAG, "FGS promotion denied in background; falling back to progress notification: ${e.message}")
+            } else {
+                Log.w(TAG, "Could not promote ImportWorker to foreground: ${e.message}")
+            }
+            ProgressNotifications.notifyImportProgress(applicationContext, current, total, force = true)
+        }
+    }
+
     override suspend fun doWork(): Result {
         ProgressNotifications.ensureChannel(applicationContext)
         return try {
             val state = loadOrBuildState()
             val total = state.sumOf { it.totalPages }
-            // Post the resumed baseline immediately — otherwise a resume (checkpoint already has,
-            // say, 200/400 done) shows an indeterminate spinner for however long the NEXT page
-            // takes to render before the first setProgress call inside the loop below fires, which
-            // for a large page can be several seconds of the UI looking stuck on a bare "Importing…".
+            // Store target total = existing committed + remaining incoming per doc so Room's
+            // commitPage() emission and placeholder subtraction stay 100% atomic (no N+1 flash).
+            val targetTotalByDoc = state
+                .groupBy { it.docId }
+                .mapValuesTo(mutableMapOf()) { (docId, list) ->
+                    val existingCommitted = importer.pageCountInDocument(docId)
+                    val remaining = list.sumOf { (it.totalPages - it.pagesCommitted).coerceAtLeast(0) }
+                    existingCommitted + remaining
+                }
+            pageProcessingTracker.setImportTargetTotals(targetTotalByDoc)
+            // Post the resumed baseline immediately and promote to a dataSync Foreground Service
+            // so minimizing or swiping RediScan from Recents never pauses or kills the import.
             val alreadyDone = state.sumOf { it.pagesCommitted }
+            promoteToForeground(alreadyDone, total)
             setProgress(workDataOf(KEY_CURRENT to alreadyDone, KEY_TOTAL to total))
-            ProgressNotifications.notifyProgress(applicationContext, ProgressNotifications.IMPORT_NOTIFICATION_ID, "Importing pages", alreadyDone, total)
+            ProgressNotifications.notifyImportProgress(applicationContext, alreadyDone, total, force = true)
             val committedDocs = state.filter { it.pagesCommitted > 0 }.mapTo(mutableSetOf()) { it.docId }
             for (s in state) {
                 if (s.pagesCommitted >= s.totalPages) continue
+                var lastCommittedForUri = s.pagesCommitted
                 runCatching {
-                    importer.importUriFromPage(Uri.parse(s.uri), s.docId, s.pagesCommitted, s.enhanceMode) { pagesCommittedSoFar ->
+                    importer.importUriFromPage(
+                        uri = Uri.parse(s.uri),
+                        docId = s.docId,
+                        startPageIndex = s.pagesCommitted,
+                        enhanceMode = s.enhanceMode,
+                        onStageProgress = { stage ->
+                            pageProcessingTracker.updateImportActiveProgress(s.docId, stage)
+                        },
+                    ) { pagesCommittedSoFar ->
                         committedDocs += s.docId
+                        lastCommittedForUri = pagesCommittedSoFar
                         val current = persistProgress(s.uri, pagesCommittedSoFar)
                         setProgress(workDataOf(KEY_CURRENT to current, KEY_TOTAL to total))
-                        ProgressNotifications.notifyProgress(applicationContext, ProgressNotifications.IMPORT_NOTIFICATION_ID, "Importing pages", current, total)
+                        ProgressNotifications.notifyImportProgress(applicationContext, current, total)
                     }
                 }.onFailure { e ->
+                    if (e is CancellationException) throw e
                     Log.w(TAG, "Import failed for ${s.uri}", e)
+                    val skipped = (s.totalPages - lastCommittedForUri).coerceAtLeast(0)
+                    if (skipped > 0) {
+                        val nextTarget = ((targetTotalByDoc[s.docId] ?: 0) - skipped).coerceAtLeast(0)
+                        targetTotalByDoc[s.docId] = nextTarget
+                        pageProcessingTracker.setDocumentImportTargetTotal(s.docId, nextTarget)
+                    }
                     // Mark it done (not "resumable") so this Uri's own failure doesn't block the rest
                     // of the batch or get retried forever — matches the old "skip failed Uris" tolerance.
                     persistProgress(s.uri, s.totalPages)
@@ -98,9 +161,12 @@ class ImportWorker @AssistedInject constructor(
             checkpointDao.deleteById(WORK_NAME)
             cleanUpCachedSources(state)
             Result.success(workDataOf(KEY_DOC_IDS to docIds.toTypedArray()))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.retry() // checkpoint row is left in place — next attempt resumes instead of restarting
         } finally {
+            pageProcessingTracker.clearImportPending()
             ProgressNotifications.cancel(applicationContext, ProgressNotifications.IMPORT_NOTIFICATION_ID)
         }
     }

@@ -250,13 +250,27 @@ class ScanLibraryRepository @Inject constructor(
     }
 
     /** Local file bytes untouched (the Trash screen still renders the page) — only the remote copy is hidden, see [enqueueRemoteTrash]. */
-    suspend fun softDeletePage(id: String) {
-        val page = pageDao.getById(id)
+    suspend fun softDeletePage(id: String) = softDeletePages(listOf(id))
+
+    /** Batch soft-delete for multi-selected pages: emits one op-log batch and checks empty docs once. */
+    suspend fun softDeletePages(ids: Collection<String>) {
+        if (ids.isEmpty()) return
         ensureHlcSeeded()
-        page?.let { p -> remotePageBlobPath(p)?.let { enqueueRemoteTrash(it, trashed = true) } }
-        emitAndApply(Op.Delete(EntityType.page, id, hlcClock.local().toString(), deviceId))
-        newPageBadgeTracker.clear(id)
-        page?.docId?.let { deleteDocumentIfEmpty(it) }
+        val affectedDocIds = LinkedHashSet<String>()
+        val ops = ArrayList<Op>(ids.size)
+        for (id in ids) {
+            val page = pageDao.getById(id)
+            if (page != null) {
+                affectedDocIds += page.docId
+                remotePageBlobPath(page)?.let { enqueueRemoteTrash(it, trashed = true) }
+            }
+            ops += Op.Delete(EntityType.page, id, hlcClock.local().toString(), deviceId)
+            newPageBadgeTracker.clear(id)
+        }
+        emitAndApply(ops)
+        for (docId in affectedDocIds) {
+            deleteDocumentIfEmpty(docId)
+        }
     }
 
     /**
@@ -271,7 +285,7 @@ class ScanLibraryRepository @Inject constructor(
      * the Trash screen renders thumbnails (hiding them would break the very screen the item now
      * lives on), and a sidecar's filename is its content hash, so it is legitimately SHARED
      * between pages with byte-identical OCR — hiding one page's sidecar could blank another live
-     * page's search text. Permanent purge still deletes all three ([enqueueRemoteDeletesForPage]);
+     * page's search text. Permanent purge still deletes all three ([collectRemoteDeletesForPage]);
      * this is an additional earlier, reversible step, not a replacement.
      *
      * A no-op on providers whose backend has no reversible trash — see [SyncProvider.trash].
@@ -375,15 +389,56 @@ class ScanLibraryRepository @Inject constructor(
      * while the entity is still `deleted` in materialized state, so a concurrent restore wins.
      */
     suspend fun purgeTrashItems(folderIds: List<String>, documentIds: List<String>, pageIds: List<String>) {
-        for (id in pageIds) {
-            pageDao.getById(id)?.let { page ->
-                resolveDocumentRemoteRelativePath(page.docId)?.let { enqueueRemoteDeletesForPage(page, it) }
-                deletePageFilesBestEffort(page)
+        val root = safRootRepository.readyRootUri()
+        val thumbsDir = root?.let { runCatching { scandocPaths.getOrCreateThumbsDir(it).path?.let(::File) }.getOrNull() }
+        val ocrDir = root?.let { runCatching { scandocPaths.getOrCreateOcrDir(it).path?.let(::File) }.getOrNull() }
+        val syncActive = isSyncActive()
+        val now = System.currentTimeMillis()
+        val remoteDeletes = mutableListOf<PendingRemoteDeleteEntity>()
+        val purgeTargets = mutableListOf<Pair<EntityType, String>>()
+
+        if (pageIds.isNotEmpty()) {
+            val docPathCache = mutableMapOf<String, String?>()
+            for (id in pageIds) {
+                pageDao.getById(id)?.let { page ->
+                    if (syncActive) {
+                        val docPath = docPathCache.getOrPut(page.docId) { resolveDocumentRemoteRelativePath(page.docId) }
+                        if (docPath != null) {
+                            collectRemoteDeletesForPage(page, docPath, includePageBlob = true, now = now, out = remoteDeletes)
+                        }
+                    }
+                    runCatching {
+                        resolvePageUri(page)?.path?.let { File(it).delete() }
+                        if (thumbsDir != null && page.blobHash.isNotBlank()) {
+                            File(thumbsDir, buildThumbFileName(page.id, page.blobHash)).delete()
+                        }
+                        if (ocrDir != null && !page.ocrHash.isNullOrBlank()) {
+                            File(ocrDir, buildOcrSidecarFileName(page.ocrHash)).delete()
+                        }
+                    }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete files for page ${page.id}: ${it.message}", it) }
+                }
+                purgeTargets += (EntityType.page to id)
             }
-            emitPurge(EntityType.page, id)
         }
-        for (id in documentIds) purgeDocumentCascading(id)
-        for (id in folderIds) purgeFolderCascading(id)
+        for (id in documentIds) {
+            collectPurgeDocumentCascading(id, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets)
+        }
+        for (id in folderIds) {
+            collectPurgeFolderCascading(id, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets)
+        }
+        if (remoteDeletes.isNotEmpty()) pendingRemoteDeleteDao.insertAll(remoteDeletes)
+        emitPurgeBatch(purgeTargets)
+    }
+
+    private suspend fun emitPurgeBatch(targets: List<Pair<EntityType, String>>) {
+        if (targets.isEmpty()) return
+        ensureHlcSeeded()
+        val ops = ArrayList<Op>(targets.size * 2)
+        for ((entityType, id) in targets) {
+            ops += Op.Upsert(entityType, id, hlcClock.local().toString(), deviceId, mapOf(PURGED_FIELD to JsonPrimitive(true)))
+            ops += Op.Delete(entityType, id, hlcClock.local().toString(), deviceId)
+        }
+        emitAndApply(ops)
     }
 
     /**
@@ -406,71 +461,75 @@ class ScanLibraryRepository @Inject constructor(
      * the existing one also makes purge beat any earlier restore from a peer, while a LATER peer
      * restore still beats the purge: ordinary LWW, no special case.
      */
-    private suspend fun emitPurge(entityType: EntityType, id: String) {
-        ensureHlcSeeded()
-        emitAndApply(
-            listOf(
-                Op.Upsert(entityType, id, hlcClock.local().toString(), deviceId, mapOf(PURGED_FIELD to JsonPrimitive(true))),
-                Op.Delete(entityType, id, hlcClock.local().toString(), deviceId),
-            ),
-        )
-    }
-
-    /**
-     * Queues the page's already-uploaded remote blob/thumb/OCR-sidecar for deletion next sync
-     * (drained by SyncEngine's `pushRemoteDeletes`). Per-file, not folder-level — a peer device
-     * concurrently adding a new page under this same document gets a distinct pageId-namespaced
-     * filename, so it can never collide with a path queued here.
-     */
-    private suspend fun enqueueRemoteDeletesForPage(page: PageEntity, docPath: String) {
-        if (!isSyncActive()) return
-        val now = System.currentTimeMillis()
+    private fun collectRemoteDeletesForPage(
+        page: PageEntity,
+        docPath: String,
+        includePageBlob: Boolean,
+        now: Long,
+        out: MutableList<PendingRemoteDeleteEntity>,
+    ) {
         if (page.blobUploaded && page.blobHash.isNotBlank()) {
-            pendingRemoteDeleteDao.insert(PendingRemoteDeleteEntity("$docPath/${buildPageFileName(page.rank, page.id, page.blobHash, page.storageFormat)}", now))
-            pendingRemoteDeleteDao.insert(PendingRemoteDeleteEntity(".scandoc/thumbs/${buildThumbFileName(page.id, page.blobHash)}", now))
+            if (includePageBlob) {
+                out += PendingRemoteDeleteEntity("$docPath/${buildPageFileName(page.rank, page.id, page.blobHash, page.storageFormat)}", now)
+            }
+            out += PendingRemoteDeleteEntity(".scandoc/thumbs/${buildThumbFileName(page.id, page.blobHash)}", now)
         }
         if (page.ocrSidecarUploaded) {
             page.ocrHash?.takeIf { it.isNotBlank() }?.let {
-                pendingRemoteDeleteDao.insert(PendingRemoteDeleteEntity(".scandoc/ocr/${buildOcrSidecarFileName(it)}", now))
+                out += PendingRemoteDeleteEntity(".scandoc/ocr/${buildOcrSidecarFileName(it)}", now)
             }
         }
     }
 
-    /**
-     * Purging a Document is irreversible, unlike soft-delete — so unlike [softDeleteDocument]
-     * (deliberately non-cascading, SPEC.md §8.7, so a restore doesn't have to separately restore
-     * every page too), this DOES cascade to every page still under it regardless of that page's
-     * own `deleted` flag. Once the Document row is gone there's no docId left for a lingering
-     * live Page row to belong to — leaving it behind would be a permanently orphaned row (and its
-     * JPEG a permanently orphaned file), never reachable or cleanable again. Also removes the
-     * Document's own on-disk folder (previously left behind entirely — the actual bug report) and,
-     * since this batch, its REMOTE directory too: the per-file queue below only ever removed the
-     * page blobs INSIDE it, so every permanently-deleted document left its (now empty) folder
-     * sitting in the user's live cloud root forever. Both providers act on a directory in one
-     * request (Drive by file id, WebDAV's DELETE on a collection is recursive), so one queued
-     * path covers the whole subtree — the per-file entries stay anyway, harmlessly: they're the
-     * only thing that reaches the flat `.scandoc/thumbs`/`.scandoc/ocr` copies, which live
-     * outside this directory entirely.
-     */
     private suspend fun purgeDocumentCascading(docId: String) {
+        val root = safRootRepository.readyRootUri()
+        val thumbsDir = root?.let { runCatching { scandocPaths.getOrCreateThumbsDir(it).path?.let(::File) }.getOrNull() }
+        val ocrDir = root?.let { runCatching { scandocPaths.getOrCreateOcrDir(it).path?.let(::File) }.getOrNull() }
+        val syncActive = isSyncActive()
+        val now = System.currentTimeMillis()
+        val remoteDeletes = mutableListOf<PendingRemoteDeleteEntity>()
+        val purgeTargets = mutableListOf<Pair<EntityType, String>>()
+        collectPurgeDocumentCascading(docId, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets)
+        if (remoteDeletes.isNotEmpty()) pendingRemoteDeleteDao.insertAll(remoteDeletes)
+        emitPurgeBatch(purgeTargets)
+    }
+
+    private suspend fun collectPurgeDocumentCascading(
+        docId: String,
+        root: Uri?,
+        thumbsDir: File?,
+        ocrDir: File?,
+        syncActive: Boolean,
+        now: Long,
+        remoteDeletes: MutableList<PendingRemoteDeleteEntity>,
+        purgeTargets: MutableList<Pair<EntityType, String>>,
+    ) {
         val doc = documentDao.getById(docId) ?: return
-        // Resolved once, before any page/doc rows are purged — a purged doc's op-log rows are
-        // gone by the time SyncEngine next runs, so its remote path can't be recomputed later.
         val docPath = documentFolderSegments(doc).joinToString("/")
-        // observeInDocument only returns still-live (deleted=0) pages — already-trashed ones are
-        // handled by purgeTrashItems' own pageIds loop. emitPurge soft-deletes as part of purging
-        // (its Delete op), so a still-live page needs no separate softDeletePage first.
-        for (page in pageDao.observeInDocument(docId).first()) {
-            enqueueRemoteDeletesForPage(page, docPath)
-            deletePageFilesBestEffort(page)
-            emitPurge(EntityType.page, page.id)
+        val pages = pageDao.observeInDocument(docId).first()
+
+        for (page in pages) {
+            if (syncActive) {
+                collectRemoteDeletesForPage(page, docPath, includePageBlob = false, now = now, out = remoteDeletes)
+            }
+            runCatching {
+                if (thumbsDir != null && page.blobHash.isNotBlank()) {
+                    File(thumbsDir, buildThumbFileName(page.id, page.blobHash)).delete()
+                }
+                if (ocrDir != null && !page.ocrHash.isNullOrBlank()) {
+                    File(ocrDir, buildOcrSidecarFileName(page.ocrHash)).delete()
+                }
+            }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete sidecars for page ${page.id}: ${it.message}", it) }
+            purgeTargets += (EntityType.page to page.id)
         }
-        enqueueRemoteDeleteIfActive(docPath)
+        if (syncActive) {
+            remoteDeletes += PendingRemoteDeleteEntity(docPath, now)
+        }
         runCatching {
-            val root = safRootRepository.readyRootUri() ?: return@runCatching
-            val rootDir = File(requireNotNull(root.path) { "Not a file:// Uri: $root" })
+            val safeRoot = root ?: return@runCatching
+            val rootDir = File(requireNotNull(safeRoot.path) { "Not a file:// Uri: $safeRoot" })
             val canonicalRootPrefix = rootDir.canonicalFile.path + File.separator
-            resolveOrCreatePath(context, root, documentFolderSegments(doc)).path?.let { path ->
+            resolveOrCreatePath(context, safeRoot, documentFolderSegments(doc)).path?.let { path ->
                 val target = File(path)
                 if (!java.nio.file.Files.isSymbolicLink(target.toPath()) &&
                     target.canonicalFile.path.startsWith(canonicalRootPrefix)
@@ -479,21 +538,35 @@ class ScanLibraryRepository @Inject constructor(
                 }
             }
         }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete folder for document $docId: ${it.message}", it) }
-        emitPurge(EntityType.document, docId)
+        purgeTargets += (EntityType.document to docId)
     }
 
-    /** Same reasoning as [purgeDocumentCascading], one level up: cascades to every child Document/Folder still under it, then removes its own local and remote directory. */
-    private suspend fun purgeFolderCascading(folderId: String) {
+    private suspend fun collectPurgeFolderCascading(
+        folderId: String,
+        root: Uri?,
+        thumbsDir: File?,
+        ocrDir: File?,
+        syncActive: Boolean,
+        now: Long,
+        remoteDeletes: MutableList<PendingRemoteDeleteEntity>,
+        purgeTargets: MutableList<Pair<EntityType, String>>,
+    ) {
         val folder = folderDao.getById(folderId) ?: return
         val folderPath = folderPathSegments(folder.id).joinToString("/")
-        for (doc in documentDao.observeInFolder(folderId).first()) purgeDocumentCascading(doc.id)
-        for (child in folderDao.observeChildren(folderId).first()) purgeFolderCascading(child.id)
-        enqueueRemoteDeleteIfActive(folderPath)
+        for (doc in documentDao.observeInFolder(folderId).first()) {
+            collectPurgeDocumentCascading(doc.id, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets)
+        }
+        for (child in folderDao.observeChildren(folderId).first()) {
+            collectPurgeFolderCascading(child.id, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets)
+        }
+        if (syncActive) {
+            remoteDeletes += PendingRemoteDeleteEntity(folderPath, now)
+        }
         runCatching {
-            val root = safRootRepository.readyRootUri() ?: return@runCatching
-            val rootDir = File(requireNotNull(root.path) { "Not a file:// Uri: $root" })
+            val safeRoot = root ?: return@runCatching
+            val rootDir = File(requireNotNull(safeRoot.path) { "Not a file:// Uri: $safeRoot" })
             val canonicalRootPrefix = rootDir.canonicalFile.path + File.separator
-            resolveOrCreatePath(context, root, folderPathSegments(folder.id)).path?.let { path ->
+            resolveOrCreatePath(context, safeRoot, folderPathSegments(folder.id)).path?.let { path ->
                 val target = File(path)
                 if (!java.nio.file.Files.isSymbolicLink(target.toPath()) &&
                     target.canonicalFile.path.startsWith(canonicalRootPrefix)
@@ -502,19 +575,7 @@ class ScanLibraryRepository @Inject constructor(
                 }
             }
         }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete directory for folder $folderId: ${it.message}", it) }
-        emitPurge(EntityType.folder, folderId)
-    }
-
-    private suspend fun deletePageFilesBestEffort(page: PageEntity) {
-        runCatching {
-            resolvePageUri(page)?.path?.let { File(it).delete() }
-            resolveThumbUri(page)?.path?.let { File(it).delete() }
-            page.ocrHash?.let { hash ->
-                val root = safRootRepository.readyRootUri() ?: return@let
-                val ocrDir = scandocPaths.getOrCreateOcrDir(root)
-                findChildDocumentUri(context, root, ocrDir, buildOcrSidecarFileName(hash))?.path?.let { File(it).delete() }
-            }
-        }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete files for page ${page.id}: ${it.message}", it) }
+        purgeTargets += (EntityType.folder to folderId)
     }
 
     suspend fun reorderPages(orderedPageIds: List<String>) {
@@ -865,19 +926,142 @@ class ScanLibraryRepository @Inject constructor(
         return newPageId
     }
 
+    /** Batched version of [movePageToDocument]: resolves destination folder/rank once and emits one op-log batch. */
+    suspend fun movePagesToDocument(
+        pageIds: Collection<String>,
+        destDocId: String,
+        resolveBytes: suspend (PageEntity) -> ByteArray?,
+    ) {
+        if (pageIds.isEmpty()) return
+        val destDoc = documentDao.getById(destDocId) ?: error("Document $destDocId not found")
+        val destFolderUri = resolveOrCreatePath(context, rootUri(), documentFolderSegments(destDoc))
+        var nextRank = (pageDao.maxRank(destDocId) ?: -1) + 1
+        ensureHlcSeeded()
+        val ops = ArrayList<Op>(pageIds.size)
+        val movedIds = ArrayList<String>(pageIds.size)
+        val affectedSrcDocIds = LinkedHashSet<String>()
+        for (pageId in pageIds) {
+            val page = pageDao.getById(pageId) ?: continue
+            val bytes = resolveBytes(page) ?: continue
+            val rank = nextRank++
+            atomicWriter.writePageAtomicallyUnder(
+                destFolderUri,
+                buildPageFileName(rank, pageId, page.blobHash, page.storageFormat),
+                page.storageFormat.mime,
+                bytes,
+            )
+            ops += Op.Upsert(
+                EntityType.page,
+                pageId,
+                hlcClock.local().toString(),
+                deviceId,
+                mapOf("docId" to JsonPrimitive(destDocId), "rank" to JsonPrimitive(rank)),
+            )
+            movedIds += pageId
+            affectedSrcDocIds += page.docId
+        }
+        if (ops.isEmpty()) return
+        emitAndApply(ops)
+        val srcNow = System.currentTimeMillis()
+        for (srcDocId in affectedSrcDocIds) {
+            documentDao.getById(srcDocId)?.let { documentDao.update(it.copy(modifiedAt = srcNow)) }
+        }
+        val destNow = maxOf(System.currentTimeMillis(), srcNow + 1L)
+        documentDao.getById(destDocId)?.let { documentDao.update(it.copy(modifiedAt = destNow)) }
+        val movedFromOtherDoc = affectedSrcDocIds.any { it != destDocId }
+        if (movedFromOtherDoc) {
+            for (pageId in movedIds) newPageBadgeTracker.markNew(pageId)
+            newPageBadgeTracker.markDocumentNew(destDocId)
+            for (srcDocId in affectedSrcDocIds) {
+                if (srcDocId != destDocId) deleteDocumentIfEmpty(srcDocId)
+            }
+        }
+    }
+
+    /** Batched version of [copyPageToDocument]: resolves destination folder/thumbs/rank once and emits one op-log batch. */
+    suspend fun copyPagesToDocument(
+        pageIds: Collection<String>,
+        destDocId: String,
+        resolveBytes: suspend (PageEntity) -> ByteArray?,
+    ): List<String> {
+        if (pageIds.isEmpty()) return emptyList()
+        val destDoc = documentDao.getById(destDocId) ?: error("Document $destDocId not found")
+        val pages = pageIds.mapNotNull { pageDao.getById(it) }
+        val newIds = copyPagesBatchInto(pages, destDoc, resolveBytes)
+        if (newIds.isNotEmpty()) {
+            for (id in newIds) newPageBadgeTracker.markNew(id)
+            newPageBadgeTracker.markDocumentNew(destDocId)
+        }
+        return newIds
+    }
+
+    private suspend fun copyPagesBatchInto(
+        srcPages: List<PageEntity>,
+        destDoc: DocumentEntity,
+        resolveBytes: suspend (PageEntity) -> ByteArray?,
+    ): List<String> {
+        if (srcPages.isEmpty()) return emptyList()
+        val root = rootUri()
+        val destFolderUri = resolveOrCreatePath(context, root, documentFolderSegments(destDoc))
+        val thumbsDir = scandocPaths.getOrCreateThumbsDir(root)
+        var nextRank = (pageDao.maxRank(destDoc.id) ?: -1) + 1
+        ensureHlcSeeded()
+        val ops = ArrayList<Op>(srcPages.size)
+        val created = ArrayList<Pair<String, Long>>(srcPages.size)
+        for (srcPage in srcPages) {
+            val bytes = resolveBytes(srcPage) ?: continue
+            val newPageId = UUID.randomUUID().toString()
+            val rank = nextRank++
+            atomicWriter.writePageAtomicallyUnder(
+                destFolderUri,
+                buildPageFileName(rank, newPageId, srcPage.blobHash, srcPage.storageFormat),
+                srcPage.storageFormat.mime,
+                bytes,
+            )
+            readThumbBytesOrNull(srcPage)?.let { thumbBytes ->
+                atomicWriter.writePageAtomicallyUnder(
+                    thumbsDir,
+                    buildThumbFileName(newPageId, srcPage.blobHash),
+                    "image/jpeg",
+                    thumbBytes,
+                )
+            }
+            ops += Op.Upsert(
+                EntityType.page,
+                newPageId,
+                hlcClock.local().toString(),
+                deviceId,
+                mapOf(
+                    "docId" to JsonPrimitive(destDoc.id),
+                    "blobHash" to JsonPrimitive(srcPage.blobHash),
+                    "imageFormat" to JsonPrimitive(srcPage.imageFormat),
+                    "rank" to JsonPrimitive(rank),
+                    "width" to JsonPrimitive(srcPage.width),
+                    "height" to JsonPrimitive(srcPage.height),
+                    "mode" to JsonPrimitive(srcPage.enhanceMode),
+                    "ocrHash" to (srcPage.ocrHash?.let(::JsonPrimitive) ?: JsonNull),
+                ),
+            )
+            created += (newPageId to bytes.size.toLong())
+        }
+        if (ops.isEmpty()) return emptyList()
+        emitAndApply(ops)
+        for ((newPageId, sizeBytes) in created) {
+            pageDao.getById(newPageId)?.let { pageDao.upsert(it.copy(sizeBytes = sizeBytes, blobUploaded = false)) }
+        }
+        documentDao.update(destDoc.copy(modifiedAt = System.currentTimeMillis()))
+        return created.map { it.first }
+    }
+
     /**
      * Deep-copies a document (new id) with all its pages into [destParentId] (null = library
-     * root). [resolveBytes] lets the caller fall back to [BlobFetcher] for a peer-only page not
-     * yet pulled locally — a page whose bytes can't be resolved is skipped (log-and-drop, same
-     * accepted policy as elsewhere in this file), not a hard failure of the whole copy.
+     * root) in one batched op-log commit.
      */
     suspend fun copyDocument(id: String, destParentId: String?, resolveBytes: suspend (PageEntity) -> ByteArray?): String {
         val doc = documentDao.getById(id) ?: error("Document $id not found")
         val newDoc = createDocument(destParentId, doc.name)
-        for (page in pageDao.observeInDocument(id).first().sortedBy { it.rank }) {
-            val bytes = resolveBytes(page) ?: continue
-            copyPageBytesInto(page, newDoc, bytes)
-        }
+        val sortedPages = pageDao.observeInDocument(id).first().sortedBy { it.rank }
+        copyPagesBatchInto(sortedPages, newDoc, resolveBytes)
         return newDoc.id
     }
 
