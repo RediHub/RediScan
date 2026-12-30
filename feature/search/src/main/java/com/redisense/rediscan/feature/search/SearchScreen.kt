@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,8 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DateRangePicker
@@ -46,6 +45,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,6 +103,7 @@ fun SearchScreen(
 
     var showDatePicker by remember { mutableStateOf(false) }
     var showFolderPicker by remember { mutableStateOf(false) }
+    var collapsedDocIds by rememberSaveable { mutableStateOf(emptySet<String>()) }
 
     val content: @Composable (PaddingValues) -> Unit = { padding ->
         Column(modifier = Modifier.fillMaxSize().background(RsTokens.OledBlack).padding(padding)) {
@@ -223,8 +224,17 @@ fun SearchScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             items(results, key = { it.docId }) { group ->
+                                val collapsed = group.docId in collapsedDocIds
                                 DocumentResultGroup(
-                                    group,
+                                    group = group,
+                                    collapsed = collapsed,
+                                    onToggleCollapse = {
+                                        collapsedDocIds = if (collapsed) {
+                                            collapsedDocIds - group.docId
+                                        } else {
+                                            collapsedDocIds + group.docId
+                                        }
+                                    },
                                     onHeaderClick = {
                                         dismissKeyboardAndFocus()
                                         onNavigateToDocument(group.docId)
@@ -396,7 +406,13 @@ private fun OcrBackfillFullScreen(state: OcrBackfillUiState) {
 }
 
 @Composable
-private fun DocumentResultGroup(group: GroupedSearchResult, onHeaderClick: () -> Unit, onPageClick: (pageId: String) -> Unit) {
+private fun DocumentResultGroup(
+    group: GroupedSearchResult,
+    collapsed: Boolean,
+    onToggleCollapse: () -> Unit,
+    onHeaderClick: () -> Unit,
+    onPageClick: (pageId: String) -> Unit,
+) {
     RsGroupedCard {
         if (group.isNameMatch) {
             Row(
@@ -442,10 +458,9 @@ private fun DocumentResultGroup(group: GroupedSearchResult, onHeaderClick: () ->
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onHeaderClick)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 group.docName,
@@ -454,14 +469,33 @@ private fun DocumentResultGroup(group: GroupedSearchResult, onHeaderClick: () ->
                 color = RsTokens.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(onClick = onHeaderClick)
+                    .padding(vertical = 6.dp),
             )
-            Text(
-                "${group.hits.size} page${if (group.hits.size == 1) "" else "s"}",
-                fontSize = 12.sp,
-                color = RsTokens.TextSecondary,
-            )
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleCollapse)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    "${group.hits.size} page${if (group.hits.size == 1) "" else "s"}",
+                    fontSize = 12.sp,
+                    color = RsTokens.TextSecondary,
+                )
+                Icon(
+                    imageVector = if (collapsed) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+                    contentDescription = if (collapsed) "Expand ${group.docName}" else "Collapse ${group.docName}",
+                    tint = RsTokens.TextSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
+        if (!collapsed) {
         RsInsetDivider()
         group.hits.forEachIndexed { idx, hit ->
             Row(
@@ -497,6 +531,7 @@ private fun DocumentResultGroup(group: GroupedSearchResult, onHeaderClick: () ->
                 }
             }
             if (idx < group.hits.lastIndex) RsInsetDivider()
+        }
         }
     }
 }

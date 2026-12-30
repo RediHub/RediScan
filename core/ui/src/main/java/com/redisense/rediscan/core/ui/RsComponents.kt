@@ -51,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -380,16 +381,14 @@ fun RsBottomDialog(
     ) {
         val density = LocalDensity.current
         val enterProgress = remember { Animatable(0f) }
+        val maxSlidePx = with(density) { 36.dp.toPx() }
         LaunchedEffect(Unit) {
             enterProgress.animateTo(1f, tween(220, easing = RsSineInOut80))
         }
-        val p = enterProgress.value
-        val slideOffsetPx = with(density) { 36.dp.toPx() } * (1f - p)
-        val scale = 0.95f + 0.05f * p
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.55f * p))
+                .drawBehind { drawRect(Color.Black.copy(alpha = 0.55f * enterProgress.value)) }
                 .imePadding()
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -405,10 +404,12 @@ fun RsBottomDialog(
                     .navigationBarsPadding()
                     .padding(horizontal = 12.dp, vertical = 12.dp)
                     .graphicsLayer {
+                        val p = enterProgress.value
+                        val scale = 0.95f + 0.05f * p
                         alpha = p
                         scaleX = scale
                         scaleY = scale
-                        translationY = slideOffsetPx
+                        translationY = maxSlidePx * (1f - p)
                     }
                     .clip(RoundedCornerShape(RsTokens.DialogCornerRadius))
                     .background(RsTokens.DialogSurface)

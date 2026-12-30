@@ -34,3 +34,27 @@ internal fun applyViewerGesture(
     return ViewerTransform(zoom, constrainViewerPan(imageSize.width.toFloat(), imageSize.height.toFloat(),
         viewportSize.width.toFloat(), viewportSize.height.toFloat(), zoom, pan))
 }
+
+internal const val DOUBLE_TAP_ZOOM = 2.5f
+
+/**
+ * Samsung Gallery-style double-tap zoom target:
+ * zooms smoothly into [tapPosition] at [DOUBLE_TAP_ZOOM] when unzoomed,
+ * or resets cleanly back to 1× centered when already zoomed in.
+ */
+internal fun doubleTapViewerTransform(
+    current: ViewerTransform,
+    tapPosition: Offset,
+    imageSize: IntSize,
+    viewportSize: IntSize,
+): ViewerTransform {
+    if (current.zoom > 1.05f) return ViewerTransform(1f, Offset.Zero)
+    val centroid = tapPosition - Offset(viewportSize.width / 2f, viewportSize.height / 2f)
+    val rawPan = centroid * (1f - DOUBLE_TAP_ZOOM)
+    val boundedPan = constrainViewerPan(
+        imageSize.width.toFloat(), imageSize.height.toFloat(),
+        viewportSize.width.toFloat(), viewportSize.height.toFloat(),
+        DOUBLE_TAP_ZOOM, rawPan,
+    )
+    return ViewerTransform(DOUBLE_TAP_ZOOM, boundedPan)
+}

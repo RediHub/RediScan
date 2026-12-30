@@ -99,6 +99,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -303,7 +304,10 @@ fun DocumentDetailScreen(
         else -> DocumentHeaderMode.NORMAL
     }
 
-    Box(modifier = modifier.background(RsTokens.OledBlack)) {
+    Box(modifier = modifier.fillMaxSize().background(if (cameFromSearch) Color.Black else RsTokens.OledBlack)) {
+        if (cameFromSearch) {
+            BackHandler(enabled = !hasLoadedPages) { onNavigateBack() }
+        } else {
         RsCollapsingScaffold(
             title = when (headerMode) {
                 DocumentHeaderMode.SELECTION -> "${selectedIds.size} selected"
@@ -782,7 +786,8 @@ fun DocumentDetailScreen(
                 )
             }
         }
-    }
+        }
+        }
 
     previewPageId?.takeIf { hasLoadedPages }?.let { pageId ->
         val pageBusy by viewModel.pageBusy.collectAsStateWithLifecycle()
@@ -806,6 +811,7 @@ fun DocumentDetailScreen(
             onDelete = viewModel::deletePage,
             resolveCardBounds = { id -> pageCardBounds[id] },
             isDualPane = isDualPane,
+            directTransition = cameFromSearch,
             onDismiss = { if (cameFromSearch) onNavigateBack() else previewPageId = null },
         )
         }
@@ -898,6 +904,7 @@ internal fun PagePreviewPager(
     onDelete: (pageId: String) -> Unit = {},
     resolveCardBounds: (String) -> Rect? = { null },
     isDualPane: Boolean = false,
+    directTransition: Boolean = false,
     onDismiss: () -> Unit = {},
 ) {
     if (pages.isEmpty()) {
@@ -930,7 +937,7 @@ internal fun PagePreviewPager(
     }
 
     val scope = rememberCoroutineScope()
-    val openProgress = remember { Animatable(0f) }
+    val openProgress = remember { Animatable(if (directTransition) 1f else 0f) }
     var dismissing by remember { mutableStateOf(false) }
     var containerBounds by remember { mutableStateOf(Rect.Zero) }
     val viewerBackdropLayer = rememberGraphicsLayer()
@@ -938,18 +945,23 @@ internal fun PagePreviewPager(
     var previewBarOrigin by remember { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(Unit) {
-        openProgress.animateTo(1f, tween(300, easing = RsSineInOut90))
+        if (!directTransition) {
+            openProgress.animateTo(1f, tween(280, easing = RsSineInOut90))
+        }
     }
 
     BackHandler(enabled = !dismissing) {
         dismissing = true
-        scope.launch {
-            openProgress.animateTo(0f, tween(240, easing = RsSineInOut90))
+        if (directTransition) {
             onDismiss()
+        } else {
+            scope.launch {
+                openProgress.animateTo(0f, tween(220, easing = RsSineInOut90))
+                onDismiss()
+            }
         }
     }
 
-    val p = openProgress.value
     val originRect = resolveCardBounds(currentPageId)
     val startScaleX = if (originRect != null && containerBounds.width > 0f) {
         (originRect.width / containerBounds.width).coerceIn(0.15f, 1f)
@@ -964,19 +976,17 @@ internal fun PagePreviewPager(
     val startTy = if (originRect != null && containerBounds.height > 0f) {
         originRect.center.y - containerBounds.center.y
     } else 0f
-    val animScale = startScale + (1f - startScale) * p
-    val animTx = startTx * (1f - p)
-    val animTy = startTy * (1f - p)
-    val cornerDp = (10f * (1f - p)).dp
 
     // No tap-to-dismiss — this screen only closes via the system back gesture/button
     // (BackHandler above), so a single-finger drag here is unambiguously a swipe, never a
     // dismiss gesture to disambiguate against.
+    // Defer openProgress reads to draw/graphicsLayer phases so the open/close animation
+    // runs at full display refresh rate (60/120Hz) with zero per-frame recomposition.
     Box(
         modifier = Modifier
             .fillMaxSize()
             .onGloballyPositioned { containerBounds = it.boundsInRoot() }
-            .background(Color.Black.copy(alpha = p)),
+            .drawBehind { drawRect(Color.Black.copy(alpha = openProgress.value)) },
     ) {
         HorizontalPager(
             state = pagerState,
@@ -986,17 +996,19 @@ internal fun PagePreviewPager(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
+                    val p = openProgress.value
+                    val animScale = startScale + (1f - startScale) * p
                     scaleX = animScale
                     scaleY = animScale
-                    translationX = animTx
-                    translationY = animTy
+                    translationX = startTx * (1f - p)
+                    translationY = startTy * (1f - p)
                     alpha = (p * 3f).coerceIn(0f, 1f)
-                    shape = RoundedCornerShape(cornerDp)
+                    shape = RoundedCornerShape((10f * (1f - p)).dp)
                     clip = p < 0.99f
                 }
                 .onGloballyPositioned { viewerLayerOrigin = it.positionInRoot() }
                 .drawWithContent {
-                    if (!hideUi && p > 0.35f) {
+                    if (!hideUi && !dismissing && openProgress.value >= 0.99f) {
                         viewerBackdropLayer.record { this@drawWithContent.drawContent() }
                         drawLayer(viewerBackdropLayer)
                     } else {
@@ -1014,6 +1026,8 @@ internal fun PagePreviewPager(
             val offset = pageTransform.pan
             var viewportSize by remember(pageId) { mutableStateOf(IntSize.Zero) }
             var imageBoxSize by remember(pageId) { mutableStateOf(IntSize.Zero) }
+            var zoomAnimJob by remember(pageId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+            var singleTapJob by remember(pageId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
             val boundedOffset = constrainViewerPan(
                 imageBoxSize.width.toFloat(), imageBoxSize.height.toFloat(),
                 viewportSize.width.toFloat(), viewportSize.height.toFloat(), scale, offset,
@@ -1028,6 +1042,10 @@ internal fun PagePreviewPager(
                         // un-consumed so HorizontalPager's own swipe still gets it. A naive
                         // detectTransformGestures() reacts to single-finger pan too (zoom=1),
                         // which silently ate every swipe before this fix.
+                        var lastTapTime = 0L
+                        var lastTapPos = Offset.Zero
+                        val doubleTapWindowMs = viewConfiguration.doubleTapTimeoutMillis.coerceAtMost(240L)
+                        val doubleTapSlop = viewConfiguration.touchSlop * 4f
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             var tapCandidate = !down.isConsumed
@@ -1041,6 +1059,10 @@ internal fun PagePreviewPager(
                                 val current = pageTransforms[pageId] ?: ViewerTransform(1f, Offset.Zero)
                                 applyViewerGesture(current, event,
                                     imageBoxSize, viewportSize)?.let { transform ->
+                                    singleTapJob?.cancel()
+                                    singleTapJob = null
+                                    zoomAnimJob?.cancel()
+                                    zoomAnimJob = null
                                     pageTransforms[pageId] = transform
                                     if (transform.zoom <= 1f || current.zoom <= 1f && transform.zoom > 1f) {
                                         controlsRevealedFor = null
@@ -1049,10 +1071,55 @@ internal fun PagePreviewPager(
                                 }
                             } while (event.changes.any { it.pressed })
                             if (tapCandidate && releasedAt - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
-                                if ((pageTransforms[pageId]?.zoom ?: 1f) > 1f) {
-                                    controlsRevealedFor = if (controlsRevealedFor == pageId) null else pageId
+                                val isDoubleTap = lastTapTime > 0L &&
+                                    (releasedAt - lastTapTime) <= doubleTapWindowMs &&
+                                    (down.position - lastTapPos).getDistance() <= doubleTapSlop
+                                if (isDoubleTap) {
+                                    singleTapJob?.cancel()
+                                    singleTapJob = null
+                                    lastTapTime = 0L
+                                    val start = pageTransforms[pageId] ?: ViewerTransform(1f, Offset.Zero)
+                                    val zoomingIn = start.zoom <= 1.05f
+                                    val target = doubleTapViewerTransform(start, down.position, imageBoxSize, viewportSize)
+                                    if (zoomingIn) {
+                                        // Hide UI cleanly once as zoom-in starts (no flash).
+                                        controlsRevealedFor = null
+                                        chromeHiddenByTap = true
+                                    } else {
+                                        // Keep/reveal UI smoothly while zooming out (no toggle flicker).
+                                        controlsRevealedFor = pageId
+                                        chromeHiddenByTap = false
+                                    }
+                                    zoomAnimJob?.cancel()
+                                    zoomAnimJob = scope.launch {
+                                        val anim = Animatable(0f)
+                                        anim.animateTo(1f, tween(240, easing = RsSineInOut90)) {
+                                            val f = value
+                                            val z = start.zoom + (target.zoom - start.zoom) * f
+                                            val px = start.pan.x + (target.pan.x - start.pan.x) * f
+                                            val py = start.pan.y + (target.pan.y - start.pan.y) * f
+                                            pageTransforms[pageId] = ViewerTransform(z, Offset(px, py))
+                                        }
+                                        pageTransforms[pageId] = target
+                                        if (zoomingIn) {
+                                            chromeHiddenByTap = false
+                                        } else {
+                                            controlsRevealedFor = null
+                                        }
+                                    }
                                 } else {
-                                    chromeHiddenByTap = !chromeHiddenByTap
+                                    lastTapTime = releasedAt
+                                    lastTapPos = down.position
+                                    singleTapJob?.cancel()
+                                    singleTapJob = scope.launch {
+                                        kotlinx.coroutines.delay(doubleTapWindowMs)
+                                        lastTapTime = 0L
+                                        if ((pageTransforms[pageId]?.zoom ?: 1f) > 1.05f) {
+                                            controlsRevealedFor = if (controlsRevealedFor == pageId) null else pageId
+                                        } else {
+                                            chromeHiddenByTap = !chromeHiddenByTap
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1112,12 +1179,16 @@ internal fun PagePreviewPager(
             }
         }
         AnimatedVisibility(
-            visible = !hideUi,
+            visible = !hideUi && !dismissing,
             enter = fadeIn(tween(180, easing = RsSineInOut80)) + scaleIn(tween(180, easing = RsSineInOut80), initialScale = 0.92f),
-            exit = fadeOut(tween(140, easing = RsSineInOut80)) + scaleOut(tween(140, easing = RsSineInOut80), targetScale = 0.92f),
+            exit = fadeOut(tween(80, easing = RsSineInOut80)) + scaleOut(tween(80, easing = RsSineInOut80), targetScale = 0.94f),
             modifier = Modifier.fillMaxSize(),
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = ((openProgress.value - 0.35f) / 0.65f).coerceIn(0f, 1f) },
+            ) {
                 Text(
                     "${pagerState.currentPage + 1}/${pages.size}",
                     color = Color.White,
@@ -1132,7 +1203,6 @@ internal fun PagePreviewPager(
                 )
 
                 val busy = pageBusy == currentPageId
-                val chromeAlpha = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
                 FrostedFloatingPillBar(
                     backdropLayer = viewerBackdropLayer,
                     offsetFromLayer = previewBarOrigin - viewerLayerOrigin,
@@ -1141,8 +1211,7 @@ internal fun PagePreviewPager(
                         .navigationBarsPadding()
                         .padding(horizontal = 24.dp, vertical = 14.dp)
                         .fillMaxWidth()
-                        .onGloballyPositioned { previewBarOrigin = it.positionInRoot() }
-                        .graphicsLayer { alpha = chromeAlpha },
+                        .onGloballyPositioned { previewBarOrigin = it.positionInRoot() },
                 ) {
                     Row(
                         modifier = Modifier

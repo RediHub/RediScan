@@ -40,13 +40,13 @@ android {
         }
     }
 
-    val appVersionCode = 239
-    val baseVersionName = "V5.3-R239"
+    val appVersionCode = 240
+    val baseVersionName = "V5.3-R240"
 
     defaultConfig {
         buildConfigField("String", "STILL_DETECTOR_VERSION", "\"5.3\"")
         buildConfigField("String", "LIVE_DETECTOR_VERSION", "\"5.3\"")
-        buildConfigField("String", "UI_VERSION", "\"3.4\"")
+        buildConfigField("String", "UI_VERSION", "\"3.6\"")
     }
 
     flavorDimensions += "tier"

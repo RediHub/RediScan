@@ -9,6 +9,8 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 
 /** Interface seam so [com.redisense.rediscan.core.data.PageOcrQueue]'s JVM test can fake this — no Robolectric in this codebase. */
@@ -25,13 +27,11 @@ interface TextRecognizer {
  * Additional scripts (Chinese/Japanese/Korean etc., SPEC.md's original "optional download" list)
  * are still out of scope — deliberately just the two this app's actual documents need for now.
  *
- * The two passes previously ran concurrently (`async`/`awaitAll`, the same pattern as
- * `PageProcessingQueue`'s parallel JPEG compresses), using independent reads of the same bitmap
- * to reduce wall time relative to two sequential ML Kit calls. They now run serially and share
- * a CPU gate with enhancement. Waiting enhancement gets a turn between models; cancellation
- * stops waiting, while actual task completion controls bitmap release and the next OCR slot.
- * This reduces simultaneous workloads, not ML Kit's internal native worker count. Isolated
- * OCR latency and thermal effects still need device measurements.
+ * Both script passes run concurrently (`async`/`await`) inside a single shared CPU gate
+ * (`processingWorkCoordinator.recognizeStage`), sharing independent read-only refs to the
+ * same bitmap (`0` extra bitmap RAM) to cut wall time from `EN + HI` down to `max(EN, HI)`.
+ * Waiting enhancement still gets priority between pages, and actual task completion controls
+ * bitmap release and the next OCR slot.
  */
 @Singleton
 class MlKitTextRecognizer @Inject constructor(
@@ -43,22 +43,27 @@ class MlKitTextRecognizer @Inject constructor(
     override suspend fun recognize(input: OcrInput, onStage: (String, Long) -> Unit): OcrResult {
         val image = InputImage.fromBitmap(input.bitmap, 0) // a plain wrapper around the bitmap ref — safe to feed to both clients
         coroutineContext.ensureActive()
-        val latinWaiting = SystemClock.elapsedRealtime()
-        val latin = processingWorkCoordinator.recognizeStage {
-            onStage("English CPU wait", SystemClock.elapsedRealtime() - latinWaiting)
-            val started = SystemClock.elapsedRealtime()
-            awaitOcrTask(input.retain()) { latinClient.process(image) }.also {
-                onStage("English", SystemClock.elapsedRealtime() - started)
+        val cpuWaiting = SystemClock.elapsedRealtime()
+        val (latin, devanagari) = processingWorkCoordinator.recognizeStage {
+            onStage("OCR CPU wait", SystemClock.elapsedRealtime() - cpuWaiting)
+            val wallStart = SystemClock.elapsedRealtime()
+            val (latinPair, hindiPair) = coroutineScope {
+                val latinDeferred = async {
+                    val started = SystemClock.elapsedRealtime()
+                    val res = awaitOcrTask(input.retain()) { latinClient.process(image) }
+                    Pair(res, SystemClock.elapsedRealtime() - started)
+                }
+                val devanagariDeferred = async {
+                    val started = SystemClock.elapsedRealtime()
+                    val res = awaitOcrTask(input.retain()) { devanagariClient.process(image) }
+                    Pair(res, SystemClock.elapsedRealtime() - started)
+                }
+                Pair(latinDeferred.await(), devanagariDeferred.await())
             }
-        }
-        coroutineContext.ensureActive()
-        val hindiWaiting = SystemClock.elapsedRealtime()
-        val devanagari = processingWorkCoordinator.recognizeStage {
-            onStage("Hindi CPU wait", SystemClock.elapsedRealtime() - hindiWaiting)
-            val started = SystemClock.elapsedRealtime()
-            awaitOcrTask(input.retain()) { devanagariClient.process(image) }.also {
-                onStage("Hindi", SystemClock.elapsedRealtime() - started)
-            }
+            onStage("English", latinPair.second)
+            onStage("Hindi", hindiPair.second)
+            onStage("Parallel EN+HI", SystemClock.elapsedRealtime() - wallStart)
+            Pair(latinPair.first, hindiPair.first)
         }
 
         // Reading-order approximation: two independent passes each return blocks in their own
