@@ -505,11 +505,12 @@ class ScanLibraryRepository @Inject constructor(
         purgeTargets: MutableList<Pair<EntityType, String>>,
     ) {
         val doc = documentDao.getById(docId) ?: return
-        val docPath = documentFolderSegments(doc).joinToString("/")
-        val pages = pageDao.observeInDocument(docId).first()
+        val docSegments = dirSegmentsForOrNull(folderDao, doc.id, doc.name, doc.parentId)
+        val docPath = docSegments?.joinToString("/")
+        val pages = pageDao.allPagesAnyState(docId)
 
         for (page in pages) {
-            if (syncActive) {
+            if (syncActive && docPath != null) {
                 collectRemoteDeletesForPage(page, docPath, includePageBlob = false, now = now, out = remoteDeletes)
             }
             runCatching {
@@ -522,22 +523,23 @@ class ScanLibraryRepository @Inject constructor(
             }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete sidecars for page ${page.id}: ${it.message}", it) }
             purgeTargets += (EntityType.page to page.id)
         }
-        if (syncActive) {
+        if (syncActive && docPath != null) {
             remoteDeletes += PendingRemoteDeleteEntity(docPath, now)
         }
-        runCatching {
-            val safeRoot = root ?: return@runCatching
-            val rootDir = File(requireNotNull(safeRoot.path) { "Not a file:// Uri: $safeRoot" })
-            val canonicalRootPrefix = rootDir.canonicalFile.path + File.separator
-            resolveOrCreatePath(context, safeRoot, documentFolderSegments(doc)).path?.let { path ->
-                val target = File(path)
-                if (!java.nio.file.Files.isSymbolicLink(target.toPath()) &&
+        if (docSegments != null) {
+            runCatching {
+                val safeRoot = root ?: return@runCatching
+                val rootDir = File(requireNotNull(safeRoot.path) { "Not a file:// Uri: $safeRoot" })
+                val canonicalRootPrefix = rootDir.canonicalFile.path + File.separator
+                val target = docSegments.fold(rootDir) { d, s -> File(d, s) }
+                if (target.exists() &&
+                    !java.nio.file.Files.isSymbolicLink(target.toPath()) &&
                     target.canonicalFile.path.startsWith(canonicalRootPrefix)
                 ) {
                     target.deleteRecursively()
                 }
-            }
-        }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete folder for document $docId: ${it.message}", it) }
+            }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete folder for document $docId: ${it.message}", it) }
+        }
         purgeTargets += (EntityType.document to docId)
     }
 
@@ -550,31 +552,35 @@ class ScanLibraryRepository @Inject constructor(
         now: Long,
         remoteDeletes: MutableList<PendingRemoteDeleteEntity>,
         purgeTargets: MutableList<Pair<EntityType, String>>,
+        visitedFolders: MutableSet<String> = mutableSetOf(),
     ) {
+        if (!visitedFolders.add(folderId)) return
         val folder = folderDao.getById(folderId) ?: return
-        val folderPath = folderPathSegments(folder.id).joinToString("/")
-        for (doc in documentDao.observeInFolder(folderId).first()) {
+        val folderSegments = folderPathSegmentsOrNull(folderDao, folder.id)
+        val folderPath = folderSegments?.joinToString("/")
+        for (doc in documentDao.getAllRaw().filter { it.parentId == folderId }) {
             collectPurgeDocumentCascading(doc.id, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets)
         }
-        for (child in folderDao.observeChildren(folderId).first()) {
-            collectPurgeFolderCascading(child.id, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets)
+        for (child in folderDao.getAllRaw().filter { it.parentId == folderId }) {
+            collectPurgeFolderCascading(child.id, root, thumbsDir, ocrDir, syncActive, now, remoteDeletes, purgeTargets, visitedFolders)
         }
-        if (syncActive) {
+        if (syncActive && folderPath != null) {
             remoteDeletes += PendingRemoteDeleteEntity(folderPath, now)
         }
-        runCatching {
-            val safeRoot = root ?: return@runCatching
-            val rootDir = File(requireNotNull(safeRoot.path) { "Not a file:// Uri: $safeRoot" })
-            val canonicalRootPrefix = rootDir.canonicalFile.path + File.separator
-            resolveOrCreatePath(context, safeRoot, folderPathSegments(folder.id)).path?.let { path ->
-                val target = File(path)
-                if (!java.nio.file.Files.isSymbolicLink(target.toPath()) &&
+        if (folderSegments != null) {
+            runCatching {
+                val safeRoot = root ?: return@runCatching
+                val rootDir = File(requireNotNull(safeRoot.path) { "Not a file:// Uri: $safeRoot" })
+                val canonicalRootPrefix = rootDir.canonicalFile.path + File.separator
+                val target = folderSegments.fold(rootDir) { d, s -> File(d, s) }
+                if (target.exists() &&
+                    !java.nio.file.Files.isSymbolicLink(target.toPath()) &&
                     target.canonicalFile.path.startsWith(canonicalRootPrefix)
                 ) {
                     target.deleteRecursively()
                 }
-            }
-        }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete directory for folder $folderId: ${it.message}", it) }
+            }.onFailure { Log.w("ScanLibraryRepository", "purge: failed to delete directory for folder $folderId: ${it.message}", it) }
+        }
         purgeTargets += (EntityType.folder to folderId)
     }
 
@@ -1276,8 +1282,16 @@ class ScanLibraryRepository @Inject constructor(
 
         val thumbFiles = File(scandocPaths.getOrCreateThumbsDir(root).path!!).listFiles().orEmpty()
         val ocrFiles = File(scandocPaths.getOrCreateOcrDir(root).path!!).listFiles().orEmpty()
-        val docFiles = documentDao.getAllRaw().associateWith { doc ->
-            File(resolveOrCreatePath(context, root, documentFolderSegments(doc)).path!!).listFiles().orEmpty()
+        val docFiles = documentDao.getAllRaw().mapNotNull { doc ->
+            val segments = dirSegmentsForOrNull(folderDao, doc.id, doc.name, doc.parentId) ?: return@mapNotNull null
+            val dir = segments.fold(rootDir) { d, s -> File(d, s) }
+            if (!dir.isDirectory ||
+                java.nio.file.Files.isSymbolicLink(dir.toPath()) ||
+                !dir.canonicalFile.path.startsWith(canonicalRootPrefix)
+            ) {
+                return@mapNotNull null
+            }
+            doc to dir.listFiles().orEmpty()
         }
 
         val pages = pageDao.getAllRaw()
@@ -1351,8 +1365,12 @@ class ScanLibraryRepository @Inject constructor(
         val allDocs = documentDao.getAllRaw()
         val dbLooksEmpty = allDocs.isEmpty() && opLogDao.getAll().isEmpty()
         val expected = buildSet {
-            for (folder in folderDao.getAllRaw()) add(folderPathSegments(folderDao, folder.id).joinToString("/"))
-            for (doc in allDocs) add(documentFolderSegments(doc).joinToString("/"))
+            for (folder in folderDao.getAllRaw()) {
+                folderPathSegmentsOrNull(folderDao, folder.id)?.let { add(it.joinToString("/")) }
+            }
+            for (doc in allDocs) {
+                dirSegmentsForOrNull(folderDao, doc.id, doc.name, doc.parentId)?.let { add(it.joinToString("/")) }
+            }
         }
         var deletedCount = 0
         val removed = mutableListOf<String>()
